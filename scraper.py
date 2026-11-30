@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Gridics Zoning Downloader - local web app
+Gridics/Propzone Data Scraper - local web app
 =========================================
 Run:      python scraper.py
 It opens  http://localhost:8765  in your browser.
@@ -454,7 +454,7 @@ def make_zip(layers, place, state, do_explode, split):
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gridics Zoning Downloader</title>
+<title>Gridics/Propzone Data Scraper</title>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --line:#e3e6ea; --text:#1d2430; --muted:#6b7480;
           --accent:#1f6feb; --accent-dark:#1858c4; --err:#c62828; --ok:#2e7d32; }
@@ -493,7 +493,7 @@ PAGE = r"""<!doctype html>
 </style></head>
 <body><div class="wrap">
   <div style="display:flex;justify-content:space-between;align-items:baseline">
-    <h1>Gridics Zoning Downloader</h1>{{LOGOUT}}
+    <h1>Gridics/Propzone Data Scraper</h1>{{LOGOUT}}
   </div>
   <p class="sub">Paste a Gridics or PropZone map link, choose layers, download GeoJSON, CSV and Shapefile.</p>
 
@@ -690,7 +690,7 @@ $('#groups').addEventListener('click', e => {
 LOGIN_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in - Gridics Zoning Downloader</title>
+<title>Sign in - Gridics/Propzone Data Scraper</title>
 <style>
   * { box-sizing:border-box; }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
@@ -705,7 +705,7 @@ LOGIN_PAGE = r"""<!doctype html>
 </style></head>
 <body>
 <form method="post" action="/login">
-  <h1>Gridics Zoning Downloader</h1>
+  <h1>Gridics/Propzone Data Scraper</h1>
   <p>Enter the team password to continue.</p>
   <div class="err">{{ERROR}}</div>
   <input type="password" name="password" placeholder="Password" autofocus required>
@@ -985,7 +985,7 @@ def main():
     url = f"http://localhost:{port}"
     local = not os.environ.get("PORT")
     print("=" * 56)
-    print("  Gridics Zoning Downloader is running")
+    print("  Gridics/Propzone Data Scraper is running")
     print(f"  Mode: {'local' if local else 'server'}  |  "
           f"Password: {'on' if APP_PASSWORD else 'off'}  |  Port: {port}")
     if local:
