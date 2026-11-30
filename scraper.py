@@ -17,14 +17,15 @@ Requirements (once):
 
 Stop the app with Ctrl+C in the CMD window.
 
-Server mode (Render etc.)
--------------------------
-When the PORT environment variable is set, the app listens on 0.0.0.0:$PORT,
-does not open a browser, and REQUIRES a login password:
-    APP_PASSWORD   the password your team types on the login page (required)
-    SECRET_KEY     any long random text; keeps people logged in across restarts
-    SESSION_HOURS  how long a login lasts (default 12)
-You can also set APP_PASSWORD locally to protect the localhost app.
+Accounts (live version, e.g. Vercel)
+------------------------------------
+Set these environment variables in your hosting settings:
+    ADMIN_USER      your admin username (default: admin)
+    ADMIN_PASSWORD  your admin password (APP_PASSWORD also works, for older setups)
+    USERS           teammate accounts, one per line or separated by ;
+                    Create each line on the Admin page after you log in.
+    SESSION_HOURS   how long a login lasts (default 12)
+Locally, with none of these set, the app opens without a login.
 """
 
 import base64
@@ -69,12 +70,15 @@ PORT = 8765
 
 ON_VERCEL = bool(os.environ.get("VERCEL"))
 SERVER_MODE = bool(os.environ.get("PORT")) or ON_VERCEL
-APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+ADMIN_USER = (os.environ.get("ADMIN_USER") or "admin").strip().lower()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD") or os.environ.get("APP_PASSWORD", "")
+USERS_RAW = os.environ.get("USERS", "")
+AUTH_ON = bool(ADMIN_PASSWORD or USERS_RAW.strip())
 # Serverless platforms run several copies of the app, so the cookie-signing key
-# must be the same everywhere: use SECRET_KEY if given, else derive it from the password.
+# must be the same everywhere: use SECRET_KEY if given, else derive it from the settings.
 SECRET_KEY = (os.environ.get("SECRET_KEY")
-              or (hashlib.sha256(b"gridics-app:" + APP_PASSWORD.encode()).hexdigest()
-                  if APP_PASSWORD else secrets.token_hex(32))).encode()
+              or (hashlib.sha256(("gridics-app:" + (ADMIN_PASSWORD or USERS_RAW)).encode()).hexdigest()
+                  if AUTH_ON else secrets.token_hex(32))).encode()
 MAX_RESPONSE = 4_300_000 if ON_VERCEL else None   # Vercel rejects responses over 4.5 MB
 SESSION_HOURS = float(os.environ.get("SESSION_HOURS", "12"))
 COOKIE = "gz_session"
@@ -493,10 +497,9 @@ PAGE = r"""<!doctype html>
 </style></head>
 <body><div class="wrap">
   <div style="display:flex;justify-content:space-between;align-items:baseline">
-    <h1>Gridics/Propzone Data Scraper</h1>{{LOGOUT}}
+    <h1>Gridics/Propzone Data Scraper</h1><span style="font-size:13px;color:#6b7480">{{USERBAR}}</span>
   </div>
-  <p class="sub">Built by Muhammad Junaid Baig.</p>
-  <p class="sub">Paste a Gridics or PropZone map link, choose layers, download GeoJSON, CSV and Shapefile in one zip file.</p>
+  <p class="sub">Paste a Gridics or PropZone map link, choose layers, download GeoJSON, CSV and Shapefile.</p>
 
   <div class="card">
     <div class="row">
@@ -707,9 +710,10 @@ LOGIN_PAGE = r"""<!doctype html>
 <body>
 <form method="post" action="/login">
   <h1>Gridics/Propzone Data Scraper</h1>
-  <p>Enter the team password to continue.</p>
+  <p>Sign in with your username and password.</p>
   <div class="err">{{ERROR}}</div>
-  <input type="password" name="password" placeholder="Password" autofocus required>
+  <input type="text" name="username" placeholder="Username" autocomplete="username" autofocus required>
+  <input type="password" name="password" placeholder="Password" autocomplete="current-password" required>
   <button type="submit">Sign in</button>
 </form>
 </body></html>
@@ -720,22 +724,92 @@ LOGIN_PAGE = r"""<!doctype html>
 # Login
 # ============================================================================
 
-def _sign(exp):
-    pw_fp = hashlib.sha256(APP_PASSWORD.encode()).hexdigest()   # changing the password logs everyone out
-    return hmac.new(SECRET_KEY, f"{exp}:{pw_fp}".encode(), hashlib.sha256).hexdigest()
+ROLES = ("admin", "viewer")
+USERNAME_RE = re.compile(r"[a-z0-9._-]{2,32}")
+PBKDF2_ITER = 150_000
 
 
-def make_session_cookie():
-    exp = int(time.time() + SESSION_HOURS * 3600)
-    return f"{exp}.{_sign(exp)}"
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_hex(8)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), PBKDF2_ITER)
+    return f"pbkdf2_sha256${PBKDF2_ITER}${salt}${dk.hex()}"
 
 
-def valid_session(value):
+def check_password(password, stored):
     try:
-        exp, sig = value.split(".", 1)
-        return int(exp) > time.time() and hmac.compare_digest(sig, _sign(int(exp)))
+        algo, it, salt, hexd = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), int(it))
+        return hmac.compare_digest(dk.hex(), hexd)
     except Exception:
         return False
+
+
+def load_users():
+    """Accounts: the admin from ADMIN_USER/ADMIN_PASSWORD, plus USERS lines
+    in the form  username:role:pbkdf2_sha256$...  (role is admin or viewer)."""
+    users = {}
+    for entry in re.split(r"[;\n,]+", USERS_RAW):
+        entry = entry.strip()
+        if not entry:
+            continue
+        parts = entry.split(":")
+        if len(parts) != 3:
+            print(f"  ! Ignoring malformed USERS entry: {parts[0]}", flush=True)
+            continue
+        name, role, pw_hash = parts[0].strip().lower(), parts[1].strip().lower(), parts[2].strip()
+        if USERNAME_RE.fullmatch(name) and role in ROLES and pw_hash.startswith("pbkdf2_sha256$"):
+            users[name] = {"role": role, "hash": pw_hash}
+    if ADMIN_PASSWORD:
+        users[ADMIN_USER] = {"role": "admin", "plain": ADMIN_PASSWORD}
+    return users
+
+
+USERS = load_users()
+
+
+def verify_login(username, password):
+    u = USERS.get(username.strip().lower())
+    if not u or not password:
+        return None
+    ok = (hmac.compare_digest(password.encode(), u["plain"].encode()) if "plain" in u
+          else check_password(password, u["hash"]))
+    return {"name": username.strip().lower(), "role": u["role"]} if ok else None
+
+
+def _fingerprint(name):
+    u = USERS.get(name)
+    if not u:
+        return None
+    # changes when the user's password or role changes, which logs them out
+    return hashlib.sha256((u["role"] + "|" + u.get("hash", u.get("plain", ""))).encode()).hexdigest()
+
+
+def _sign(name, exp):
+    fp = _fingerprint(name)
+    if fp is None:
+        return None
+    return hmac.new(SECRET_KEY, f"{name}:{exp}:{fp}".encode(), hashlib.sha256).hexdigest()
+
+
+def make_session_cookie(name):
+    exp = int(time.time() + SESSION_HOURS * 3600)
+    return f"{name}.{exp}.{_sign(name, exp)}"
+
+
+def session_user(value):
+    """Return {'name','role'} for a valid cookie, else None."""
+    try:
+        name, exp, sig = value.rsplit(".", 2)
+        if int(exp) < time.time() or name not in USERS:
+            return None
+        good = _sign(name, int(exp))
+        if good and hmac.compare_digest(sig, good):
+            return {"name": name, "role": USERS[name]["role"]}
+    except Exception:
+        pass
+    return None
 
 
 _fails = {}
@@ -757,6 +831,113 @@ def record_fail(ip):
 # ============================================================================
 # Local server
 # ============================================================================
+
+ADMIN_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin - Gridics/Propzone Data Scraper</title>
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:#f6f7f9; color:#1d2430; }
+  .wrap { max-width:820px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:22px; margin:0; } h2 { font-size:16px; margin:0 0 10px; }
+  .top { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:18px; }
+  .top a { color:#1f6feb; font-size:13px; text-decoration:none; margin-left:12px; }
+  .card { background:#fff; border:1px solid #e3e6ea; border-radius:10px; padding:16px; margin-bottom:16px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid #eef0f3; }
+  th { color:#6b7480; font-weight:600; font-size:12px; text-transform:uppercase; }
+  .pill { font-size:11px; padding:1px 7px; border-radius:10px; background:#e8f0fe; color:#1f6feb; }
+  .pill.admin { background:#fdecea; color:#c62828; }
+  .muted { color:#6b7480; }
+  .grid { display:grid; grid-template-columns:1fr 1fr 140px; gap:8px; }
+  input, select, textarea { width:100%; padding:9px 10px; border:1px solid #e3e6ea; border-radius:8px; font:inherit; }
+  textarea { font-family:ui-monospace,Consolas,monospace; font-size:12px; height:90px; resize:vertical; }
+  button { padding:9px 14px; border:1px solid #e3e6ea; border-radius:8px; background:#fff; cursor:pointer; font-size:13px; }
+  button.primary { background:#1f6feb; border-color:#1f6feb; color:#fff; font-weight:600; }
+  .row { display:flex; gap:8px; margin-top:10px; align-items:center; }
+  .err { color:#c62828; } .ok { color:#2e7d32; }
+  ol { padding-left:20px; margin:8px 0 0; } li { margin-bottom:4px; }
+  code { background:#f0f2f5; padding:1px 5px; border-radius:4px; }
+  #result { display:none; margin-top:14px; }
+</style></head>
+<body><div class="wrap">
+  <div class="top"><h1>Admin</h1>
+    <span><a href="/">Back to scraper</a><a href="/logout">Log out</a></span></div>
+
+  <div class="card">
+    <h2>Accounts ({{COUNT}})</h2>
+    <table><tr><th>Username</th><th>Role</th><th>Where it is set</th></tr>{{ROWS}}</table>
+    <p class="muted" style="margin:10px 0 0">To remove someone, delete their entry from <code>USERS</code> in your
+      hosting settings and redeploy. They are logged out immediately after the redeploy.</p>
+  </div>
+
+  <div class="card">
+    <h2>Add or change a teammate</h2>
+    <div class="grid">
+      <input id="u" placeholder="Username (e.g. ali)" autocomplete="off">
+      <input id="p" placeholder="Password (min 8 characters)" autocomplete="off">
+      <select id="r"><option value="viewer">Viewer</option><option value="admin">Admin</option></select>
+    </div>
+    <div class="row">
+      <button id="gen">Generate password</button>
+      <button class="primary" id="make">Create account line</button>
+      <span id="msg"></span>
+    </div>
+
+    <div id="result">
+      <p style="margin:0 0 6px"><b>New value for <code>USERS</code></b> (all teammates, including the new one):</p>
+      <textarea id="full" readonly></textarea>
+      <div class="row"><button id="copy">Copy</button><span id="copied" class="ok"></span></div>
+      <ol>
+        <li>Vercel: open your project, then <b>Settings</b>, then <b>Environment Variables</b>.</li>
+        <li>Edit <code>USERS</code> (or add it the first time), paste this value, and save.</li>
+        <li>Go to <b>Deployments</b>, open the latest one, click <b>⋯</b>, then <b>Redeploy</b>.</li>
+        <li>Send the teammate their username and password privately.</li>
+      </ol>
+      <p class="muted" style="margin:8px 0 0">The password is stored only as a scrambled hash; nobody can read it back,
+        including you. If a teammate forgets it, create the account again with a new password.</p>
+    </div>
+  </div>
+</div>
+<script>
+const $ = s => document.querySelector(s);
+function msg(t, c) { $('#msg').textContent = t; $('#msg').className = c || ''; }
+$('#gen').onclick = () => {
+  const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const a = new Uint32Array(14); crypto.getRandomValues(a);
+  $('#p').value = Array.from(a, x => chars[x % chars.length]).join('');
+};
+$('#make').onclick = async () => {
+  msg('Working...');
+  const r = await fetch('/api/admin/new-user', { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ username: $('#u').value, password: $('#p').value, role: $('#r').value }) });
+  if (r.status === 401) { location.href = '/login'; return; }
+  const j = await r.json();
+  if (!r.ok) { msg(j.error || 'Error', 'err'); return; }
+  $('#full').value = j.full;
+  $('#result').style.display = 'block';
+  msg(j.replaced ? 'Account updated: follow the steps below.' : 'Account created: follow the steps below.', 'ok');
+};
+$('#copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('#full').value); }
+  catch (e) { $('#full').select(); document.execCommand('copy'); }
+  $('#copied').textContent = 'Copied';
+};
+</script>
+</body></html>
+"""
+
+
+def admin_page(user):
+    rows = []
+    for name, u in sorted(USERS.items(), key=lambda x: (x[1]["role"] != "admin", x[0])):
+        where = "ADMIN_USER / ADMIN_PASSWORD" if "plain" in u else "USERS"
+        rows.append(f'<tr><td>{html_lib.escape(name)}{" (you)" if name == user["name"] else ""}</td>'
+                    f'<td><span class="pill {u["role"]}">{u["role"]}</span></td>'
+                    f'<td class="muted">{where}</td></tr>')
+    return ADMIN_PAGE.replace("{{ROWS}}", "".join(rows)).replace("{{COUNT}}", str(len(USERS)))
+
 
 class Request:
     """Framework-neutral request, so the same code serves localhost and Vercel."""
@@ -780,11 +961,18 @@ class Request:
     def is_https(self):
         return self.header("x-forwarded-proto").lower() == "https"
 
+    def user(self):
+        """The logged-in user, or a local 'admin' when no accounts are configured."""
+        if not AUTH_ON:
+            return {"name": "local", "role": "admin"}
+        try:
+            c = SimpleCookie(self.header("cookie"))
+        except Exception:
+            return None
+        return session_user(c[COOKIE].value) if COOKIE in c else None
+
     def authed(self):
-        if not APP_PASSWORD:
-            return True
-        c = SimpleCookie(self.header("cookie"))
-        return COOKIE in c and valid_session(c[COOKIE].value)
+        return self.user() is not None
 
     def cookie(self, value, max_age):
         flags = "; Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if self.is_https() else "")
@@ -816,26 +1004,38 @@ def _login_resp(error="", status=200):
                  "text/html; charset=utf-8")
 
 
+def _userbar(user):
+    if not AUTH_ON:
+        return ""
+    admin = ' · <a href="/admin" style="color:#1f6feb">Admin</a>' if user["role"] == "admin" else ""
+    return (f'{html_lib.escape(user["name"])} ({user["role"]}){admin} · '
+            '<a href="/logout" style="color:#6b7480">Log out</a>')
+
+
 def handle(req):
     """Route a request. Returns (status, [(header, value)], body_bytes)."""
-    if SERVER_MODE and not APP_PASSWORD:
-        return _resp(500, "APP_PASSWORD is not set. Add it in your hosting settings.")
+    if SERVER_MODE and not AUTH_ON:
+        return _resp(500, "No accounts are set up. Add ADMIN_PASSWORD in your hosting settings.")
 
+    user = req.user()
     if req.method in ("GET", "HEAD"):
         if req.path == "/healthz":
             return _resp(200, "ok")
         if req.path == "/login":
-            if not APP_PASSWORD or req.authed():
-                return _redirect("/")
-            return _login_resp()
+            return _redirect("/") if user else _login_resp()
         if req.path == "/logout":
-            return _redirect("/login" if APP_PASSWORD else "/", req.cookie("", 0))
+            return _redirect("/login" if AUTH_ON else "/", req.cookie("", 0))
         if req.path in ("/", "/index.html"):
-            if not req.authed():
+            if not user:
                 return _redirect("/login")
-            logout = ('<a href="/logout" style="font-size:13px;color:#6b7480">Log out</a>'
-                      if APP_PASSWORD else "")
-            return _resp(200, PAGE.replace("{{LOGOUT}}", logout), "text/html; charset=utf-8")
+            return _resp(200, PAGE.replace("{{USERBAR}}", _userbar(user)),
+                         "text/html; charset=utf-8")
+        if req.path == "/admin":
+            if not user:
+                return _redirect("/login")
+            if user["role"] != "admin":
+                return _resp(403, "Admins only.")
+            return _resp(200, admin_page(user), "text/html; charset=utf-8")
         return _resp(404, "Not found")
 
     if req.method != "POST":
@@ -843,17 +1043,21 @@ def handle(req):
 
     if req.path == "/login":
         return _handle_login(req)
-    if not req.authed():
+    if not user:
         return _json_resp({"error": "Not logged in"}, 401)
     try:
         body = json.loads(req.body or b"{}")
         if req.path == "/api/layers":
-            return _json_resp(api_layers(body))
+            return _json_resp(api_layers(body, user))
         if req.path == "/api/download":
-            return api_download(body)
+            return api_download(body, user)
+        if req.path == "/api/admin/new-user":
+            if user["role"] != "admin":
+                return _json_resp({"error": "Admins only."}, 403)
+            return _json_resp(api_new_user(body))
         return _json_resp({"error": "Unknown endpoint"}, 404)
     except Exception as e:
-        print(f"  ! {e}", flush=True)
+        print(f"  ! [{user['name']}] {e}", flush=True)
         return _json_resp({"error": str(e)}, 400)
 
 
@@ -862,17 +1066,38 @@ def _handle_login(req):
     if too_many_fails(ip):
         return _login_resp("Too many attempts. Try again in 15 minutes.", 429)
     form = parse_qs(req.body[:4096].decode("utf-8", "replace"))
-    given = (form.get("password") or [""])[0]
-    if APP_PASSWORD and hmac.compare_digest(given.encode(), APP_PASSWORD.encode()):
+    username = (form.get("username") or [""])[0]
+    password = (form.get("password") or [""])[0]
+    user = verify_login(username, password)
+    if user:
         with _fails_lock:
             _fails.pop(ip, None)
-        return _redirect("/", req.cookie(make_session_cookie(), int(SESSION_HOURS * 3600)))
+        print(f"  Login: {user['name']} ({user['role']})", flush=True)
+        return _redirect("/", req.cookie(make_session_cookie(user["name"]),
+                                         int(SESSION_HOURS * 3600)))
     record_fail(ip)
-    print(f"  ! Failed login from {ip}", flush=True)
-    return _login_resp("Wrong password.", 401)
+    print(f"  ! Failed login for '{username[:40]}' from {ip}", flush=True)
+    return _login_resp("Wrong username or password.", 401)
 
 
-def api_layers(body):
+def api_new_user(body):
+    name = str(body.get("username") or "").strip().lower()
+    password = str(body.get("password") or "")
+    role = str(body.get("role") or "viewer").lower()
+    if not USERNAME_RE.fullmatch(name):
+        raise RuntimeError("Username: 2-32 characters, lowercase letters, numbers, dot, dash or underscore.")
+    if name == ADMIN_USER:
+        raise RuntimeError("That name is your admin username. Pick another.")
+    if len(password) < 8:
+        raise RuntimeError("Password must be at least 8 characters.")
+    if role not in ROLES:
+        raise RuntimeError("Role must be admin or viewer.")
+    line = f"{name}:{role}:{hash_password(password)}"
+    others = [f"{n}:{u['role']}:{u['hash']}" for n, u in USERS.items() if "hash" in u and n != name]
+    return {"line": line, "full": ";".join(others + [line]), "replaced": name in USERS}
+
+
+def api_layers(body, user):
     url = (body.get("url") or "").strip()
     if "gridics.com" not in url:
         raise RuntimeError("Please paste a map.gridics.com or propzone.gridics.com URL.")
@@ -886,12 +1111,12 @@ def api_layers(body):
     for l in layers:
         l["inUrl"] = l["id"] in url_set
         l["code"] = re.sub(r"^[a-z]{2}-city-land_use-", "", l["id"])
-    print(f"  Loaded {len(layers)} layers for {place}", flush=True)
+    print(f"  [{user['name']}] Loaded {len(layers)} layers for {place}", flush=True)
     return {"place": place, "placeTitle": place_title, "state": state, "city": info["city"],
             "layers": layers, "kinds": [KIND_ZONING, KIND_OVERLAY, KIND_OTHER, KIND_MZO]}
 
 
-def api_download(body):
+def api_download(body, user):
     # The page sends the layer details it already has, so this works on serverless
     # hosts where each request may run on a different copy of the app.
     layers = []
@@ -904,7 +1129,7 @@ def api_download(body):
     place, state = str(body.get("place") or ""), str(body.get("state") or "")
     if not re.fullmatch(r"[a-z]{2}-state-place-[\w-]+", place) or not re.fullmatch(r"[a-z]{2}", state):
         raise RuntimeError("Invalid place. Load the layers again.")
-    print(f"  Downloading {len(layers)} layer(s)...", flush=True)
+    print(f"  [{user['name']}] Downloading {len(layers)} layer(s) for {place}...", flush=True)
     data, n, missing = make_zip(layers, place, state,
                                 bool(body.get("explode")), bool(body.get("split")))
     if MAX_RESPONSE and len(data) > MAX_RESPONSE:
@@ -976,8 +1201,8 @@ def free_port(start):
 
 def main():
     if os.environ.get("PORT"):
-        if not APP_PASSWORD:
-            sys.exit("APP_PASSWORD is not set. Add it as an environment variable before going live.")
+        if not AUTH_ON:
+            sys.exit("ADMIN_PASSWORD is not set. Add it as an environment variable before going live.")
         host, port = "0.0.0.0", int(os.environ["PORT"])
     else:
         host, port = "127.0.0.1", free_port(PORT)
@@ -988,7 +1213,7 @@ def main():
     print("=" * 56)
     print("  Gridics/Propzone Data Scraper is running")
     print(f"  Mode: {'local' if local else 'server'}  |  "
-          f"Password: {'on' if APP_PASSWORD else 'off'}  |  Port: {port}")
+          f"Login: {f'on, {len(USERS)} account(s)' if AUTH_ON else 'off'}  |  Port: {port}")
     if local:
         print(f"  Open: {url}")
         print("  Press Ctrl+C to stop")
