@@ -495,7 +495,8 @@ PAGE = r"""<!doctype html>
   <div style="display:flex;justify-content:space-between;align-items:baseline">
     <h1>Gridics/Propzone Data Scraper</h1>{{LOGOUT}}
   </div>
-  <p class="sub">Paste a Gridics or PropZone map link, choose layers, download GeoJSON, CSV and Shapefile.</p>
+  <p class="sub">Built by Muhammad Junaid Baig.</p>
+  <p class="sub">Paste a Gridics or PropZone map link, choose layers, download GeoJSON, CSV and Shapefile in one zip file.</p>
 
   <div class="card">
     <div class="row">
