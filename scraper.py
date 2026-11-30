@@ -67,9 +67,15 @@ API = "https://pr1-api.gridics.com/api/ui-api"
 PAGE_SIZE = 100
 PORT = 8765
 
-SERVER_MODE = bool(os.environ.get("PORT"))
+ON_VERCEL = bool(os.environ.get("VERCEL"))
+SERVER_MODE = bool(os.environ.get("PORT")) or ON_VERCEL
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
-SECRET_KEY = (os.environ.get("SECRET_KEY") or secrets.token_hex(32)).encode()
+# Serverless platforms run several copies of the app, so the cookie-signing key
+# must be the same everywhere: use SECRET_KEY if given, else derive it from the password.
+SECRET_KEY = (os.environ.get("SECRET_KEY")
+              or (hashlib.sha256(b"gridics-app:" + APP_PASSWORD.encode()).hexdigest()
+                  if APP_PASSWORD else secrets.token_hex(32))).encode()
+MAX_RESPONSE = 4_300_000 if ON_VERCEL else None   # Vercel rejects responses over 4.5 MB
 SESSION_HOURS = float(os.environ.get("SESSION_HOURS", "12"))
 COOKIE = "gz_session"
 MAX_FAILS, FAIL_WINDOW = 8, 15 * 60          # 8 wrong passwords per 15 min per IP
@@ -281,6 +287,13 @@ def _find_geom(obj):
     return None
 
 
+def _round(c, nd=7):
+    """7 decimals = about 1 cm; keeps files smaller without visible change."""
+    if c and isinstance(c[0], (int, float)):
+        return [round(v, nd) for v in c]
+    return [_round(x, nd) for x in c]
+
+
 def fetch_geometry(layer_id, state):
     if layer_id in _geom_cache:
         return _geom_cache[layer_id]
@@ -291,6 +304,7 @@ def fetch_geometry(layer_id, state):
     match = [i for i in items if i.get("id") == layer_id] or items
     geom = _find_geom(match[0].get("gisData")) if match else None
     if geom:
+        geom = {"type": geom["type"], "coordinates": _round(geom["coordinates"])}
         _geom_cache[layer_id] = geom
     return geom
 
@@ -591,25 +605,57 @@ function pick(mode) {
   render();
 }
 
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+async function requestZip(layers) {
+  const r = await fetch('/api/download', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ layers, place: DATA.place, state: DATA.state,
+                           explode: $('#explode').checked, split: $('#split').checked })});
+  if (r.status === 401) { location.href = '/login'; throw new Error('Session expired, please log in again.'); }
+  if (r.status === 413) return { tooLarge: true };
+  if (!r.ok) {
+    let msg = r.statusText;
+    try { msg = (await r.json()).error || msg; } catch (e) {}
+    throw new Error(msg);
+  }
+  const name = (r.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/);
+  return { blob: await r.blob(), name: name ? name[1] : 'gridics_layers.zip',
+           features: +(r.headers.get('X-Feature-Count') || 0),
+           missing: +(r.headers.get('X-Missing-Layers') || 0) };
+}
+
 async function download() {
-  const ids = [...selected];
+  const layers = DATA.layers.filter(l => selected.has(l.id))
+                            .map(l => ({ id: l.id, title: l.title, kind: l.kind }));
   $('#dlBtn').disabled = true;
-  status(`Downloading ${ids.length} layer(s) from Gridics...`);
+  status(`Downloading ${layers.length} layer(s) from Gridics...`);
   try {
-    const r = await post('/api/download', {
-      ids, place: DATA.place, state: DATA.state,
-      explode: $('#explode').checked, split: $('#split').checked
-    });
-    const blob = await r.blob();
-    const name = (r.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/);
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = name ? name[1] : 'gridics_layers.zip';
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    const missing = r.headers.get('X-Missing-Layers');
-    status(`Done: ${r.headers.get('X-Feature-Count')} features saved to ${a.download}` +
-           (missing && missing !== '0' ? ` (${missing} layer(s) had no geometry, see README in the ZIP)` : ''), 'ok');
+    const res = await requestZip(layers);
+    if (!res.tooLarge) {
+      saveBlob(res.blob, res.name);
+      status(`Done: ${res.features} features saved to ${res.name}` +
+             (res.missing ? ` (${res.missing} layer(s) had no geometry, see README in the ZIP)` : ''), 'ok');
+      return;
+    }
+    // Too big for one file on this host: download one ZIP per layer instead
+    let ok = 0, failed = [];
+    for (let i = 0; i < layers.length; i++) {
+      status(`Selection is too large for one file. Downloading layer ${i + 1} of ${layers.length} as separate ZIPs...`);
+      try {
+        const one = await requestZip([layers[i]]);
+        if (one.tooLarge) { failed.push(layers[i].title + ' (too large)'); continue; }
+        saveBlob(one.blob, one.name); ok++;
+        await new Promise(r => setTimeout(r, 400));   // let the browser save each file
+      } catch (e) { failed.push(layers[i].title + ' (' + e.message + ')'); }
+    }
+    status(`Saved ${ok} ZIP file(s), one per layer.` + (failed.length ? ' Not saved: ' + failed.join(', ') : ''),
+           failed.length ? 'err' : 'ok');
   } catch (e) {
     status('Error: ' + e.message, 'err');
   } finally {
@@ -711,157 +757,212 @@ def record_fail(ip):
 # Local server
 # ============================================================================
 
+class Request:
+    """Framework-neutral request, so the same code serves localhost and Vercel."""
+    def __init__(self, method, path, headers, body, client_ip):
+        self.method = method
+        self.path = path.split("?")[0]
+        self.headers = {k.lower(): v for k, v in headers.items()}
+        self.body = body
+        self.client_ip = client_ip
+
+    def header(self, name, default=""):
+        return self.headers.get(name.lower(), default)
+
+    def ip(self):
+        for h in ("cf-connecting-ip", "true-client-ip", "x-real-ip"):
+            if self.header(h):
+                return self.header(h).strip()
+        fwd = self.header("x-forwarded-for")
+        return fwd.split(",")[0].strip() if fwd else self.client_ip
+
+    def is_https(self):
+        return self.header("x-forwarded-proto").lower() == "https"
+
+    def authed(self):
+        if not APP_PASSWORD:
+            return True
+        c = SimpleCookie(self.header("cookie"))
+        return COOKIE in c and valid_session(c[COOKIE].value)
+
+    def cookie(self, value, max_age):
+        flags = "; Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if self.is_https() else "")
+        return f"{COOKIE}={value}; Max-Age={max_age}{flags}"
+
+
+def _resp(status, body=b"", ctype="text/plain; charset=utf-8", headers=None):
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    h = [("Content-Type", ctype), ("Content-Length", str(len(body))),
+         ("Cache-Control", "no-store")]
+    h += list((headers or {}).items())
+    return status, h, body
+
+
+def _json_resp(obj, status=200):
+    return _resp(status, json.dumps(obj), "application/json")
+
+
+def _redirect(where, cookie=None):
+    h = {"Location": where}
+    if cookie:
+        h["Set-Cookie"] = cookie
+    return _resp(303, b"", headers=h)
+
+
+def _login_resp(error="", status=200):
+    return _resp(status, LOGIN_PAGE.replace("{{ERROR}}", html_lib.escape(error)),
+                 "text/html; charset=utf-8")
+
+
+def handle(req):
+    """Route a request. Returns (status, [(header, value)], body_bytes)."""
+    if SERVER_MODE and not APP_PASSWORD:
+        return _resp(500, "APP_PASSWORD is not set. Add it in your hosting settings.")
+
+    if req.method in ("GET", "HEAD"):
+        if req.path == "/healthz":
+            return _resp(200, "ok")
+        if req.path == "/login":
+            if not APP_PASSWORD or req.authed():
+                return _redirect("/")
+            return _login_resp()
+        if req.path == "/logout":
+            return _redirect("/login" if APP_PASSWORD else "/", req.cookie("", 0))
+        if req.path in ("/", "/index.html"):
+            if not req.authed():
+                return _redirect("/login")
+            logout = ('<a href="/logout" style="font-size:13px;color:#6b7480">Log out</a>'
+                      if APP_PASSWORD else "")
+            return _resp(200, PAGE.replace("{{LOGOUT}}", logout), "text/html; charset=utf-8")
+        return _resp(404, "Not found")
+
+    if req.method != "POST":
+        return _resp(405, "Method not allowed")
+
+    if req.path == "/login":
+        return _handle_login(req)
+    if not req.authed():
+        return _json_resp({"error": "Not logged in"}, 401)
+    try:
+        body = json.loads(req.body or b"{}")
+        if req.path == "/api/layers":
+            return _json_resp(api_layers(body))
+        if req.path == "/api/download":
+            return api_download(body)
+        return _json_resp({"error": "Unknown endpoint"}, 404)
+    except Exception as e:
+        print(f"  ! {e}", flush=True)
+        return _json_resp({"error": str(e)}, 400)
+
+
+def _handle_login(req):
+    ip = req.ip()
+    if too_many_fails(ip):
+        return _login_resp("Too many attempts. Try again in 15 minutes.", 429)
+    form = parse_qs(req.body[:4096].decode("utf-8", "replace"))
+    given = (form.get("password") or [""])[0]
+    if APP_PASSWORD and hmac.compare_digest(given.encode(), APP_PASSWORD.encode()):
+        with _fails_lock:
+            _fails.pop(ip, None)
+        return _redirect("/", req.cookie(make_session_cookie(), int(SESSION_HOURS * 3600)))
+    record_fail(ip)
+    print(f"  ! Failed login from {ip}", flush=True)
+    return _login_resp("Wrong password.", 401)
+
+
+def api_layers(body):
+    url = (body.get("url") or "").strip()
+    if "gridics.com" not in url:
+        raise RuntimeError("Please paste a map.gridics.com or propzone.gridics.com URL.")
+    info = parse_map_url(url)
+    place, place_title = resolve_place(info)
+    state = info["state"] or place.split("-")[0]
+    layers = list_layers(place, state, info["city"])
+    if not layers:
+        raise RuntimeError("Gridics returned no layers for this place.")
+    url_set = set(info["url_layers"])
+    for l in layers:
+        l["inUrl"] = l["id"] in url_set
+        l["code"] = re.sub(r"^[a-z]{2}-city-land_use-", "", l["id"])
+    print(f"  Loaded {len(layers)} layers for {place}", flush=True)
+    return {"place": place, "placeTitle": place_title, "state": state, "city": info["city"],
+            "layers": layers, "kinds": [KIND_ZONING, KIND_OVERLAY, KIND_OTHER, KIND_MZO]}
+
+
+def api_download(body):
+    # The page sends the layer details it already has, so this works on serverless
+    # hosts where each request may run on a different copy of the app.
+    layers = []
+    for l in body.get("layers") or []:
+        if isinstance(l, dict) and l.get("id"):
+            layers.append({"id": str(l["id"]), "title": str(l.get("title") or l["id"]),
+                           "kind": l.get("kind") if l.get("kind") in KIND_ORDER else KIND_OTHER})
+    if not layers:
+        raise RuntimeError("No layers selected.")
+    place, state = str(body.get("place") or ""), str(body.get("state") or "")
+    if not re.fullmatch(r"[a-z]{2}-state-place-[\w-]+", place) or not re.fullmatch(r"[a-z]{2}", state):
+        raise RuntimeError("Invalid place. Load the layers again.")
+    print(f"  Downloading {len(layers)} layer(s)...", flush=True)
+    data, n, missing = make_zip(layers, place, state,
+                                bool(body.get("explode")), bool(body.get("split")))
+    if MAX_RESPONSE and len(data) > MAX_RESPONSE:
+        print(f"  ZIP is {len(data) / 1e6:.1f} MB, too large for one response", flush=True)
+        return _json_resp({"error": "too_large", "size": len(data)}, 413)
+    suffix = safe_name(layers[0]["title"]) if len(layers) == 1 else "selected"
+    fname = f"{place}_{suffix}_{time.strftime('%Y%m%d_%H%M')}.zip"
+    print(f"  Done: {n} features -> {fname}", flush=True)
+    return _resp(200, data, "application/zip", {
+        "Content-Disposition": f'attachment; filename="{fname}"',
+        "X-Feature-Count": str(n), "X-Missing-Layers": str(len(missing)),
+        "Access-Control-Expose-Headers": "Content-Disposition, X-Feature-Count, X-Missing-Layers"})
+
+
+# ---------------------------------------------------------------------------
+# WSGI app (used by Vercel and any WSGI host)
+# ---------------------------------------------------------------------------
+
+def app(environ, start_response):
+    headers = {k[5:].replace("_", "-"): v for k, v in environ.items() if k.startswith("HTTP_")}
+    if environ.get("CONTENT_TYPE"):
+        headers["content-type"] = environ["CONTENT_TYPE"]
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        length = 0
+    body = environ["wsgi.input"].read(length) if length > 0 else b""
+    req = Request(environ.get("REQUEST_METHOD", "GET"), environ.get("PATH_INFO", "/") or "/",
+                  headers, body, environ.get("REMOTE_ADDR", ""))
+    status, hdrs, data = handle(req)
+    reason = {200: "OK", 303: "See Other", 400: "Bad Request", 401: "Unauthorized",
+              404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large",
+              429: "Too Many Requests", 500: "Internal Server Error"}.get(status, "OK")
+    start_response(f"{status} {reason}", hdrs)
+    return [b"" if req.method == "HEAD" else data]
+
+
+# ---------------------------------------------------------------------------
+# Built-in server (python scraper.py on your computer, or Render)
+# ---------------------------------------------------------------------------
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # keep the CMD window quiet
 
-    def _send(self, status, body, ctype, extra=None):
+    def _serve(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length > 0 else b""
+        req = Request(self.command, self.path, dict(self.headers.items()), body,
+                      self.client_address[0])
+        status, hdrs, data = handle(req)
         self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        for k, v in (extra or {}).items():
+        for k, v in hdrs:
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
-    def _json(self, obj, status=200):
-        self._send(status, json.dumps(obj).encode("utf-8"), "application/json")
-
-    # ---- auth helpers
-    def _client_ip(self):
-        # Render sits behind Cloudflare, which sets these headers itself
-        for h in ("CF-Connecting-IP", "True-Client-IP"):
-            if self.headers.get(h):
-                return self.headers[h].strip()
-        fwd = self.headers.get("X-Forwarded-For", "")
-        return fwd.split(",")[0].strip() if fwd else self.client_address[0]
-
-    def _is_https(self):
-        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
-
-    def _authed(self):
-        if not APP_PASSWORD:
-            return True
-        c = SimpleCookie(self.headers.get("Cookie", ""))
-        return COOKIE in c and valid_session(c[COOKIE].value)
-
-    def _cookie_header(self, value, max_age):
-        flags = "; Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if self._is_https() else "")
-        return f"{COOKIE}={value}; Max-Age={max_age}{flags}"
-
-    def _redirect(self, where, cookie=None):
-        self.send_response(303)
-        self.send_header("Location", where)
-        if cookie:
-            self.send_header("Set-Cookie", cookie)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def _login_page(self, error="", status=200):
-        page = LOGIN_PAGE.replace("{{ERROR}}", html_lib.escape(error))
-        self._send(status, page.encode("utf-8"), "text/html; charset=utf-8")
-
-    # ---- routes
-    def do_GET(self):
-        path = self.path.split("?")[0]
-        if path == "/healthz":
-            self._send(200, b"ok", "text/plain")
-        elif path == "/login":
-            if not APP_PASSWORD or self._authed():
-                self._redirect("/")
-            else:
-                self._login_page()
-        elif path == "/logout":
-            self._redirect("/login" if APP_PASSWORD else "/", self._cookie_header("", 0))
-        elif path in ("/", "/index.html"):
-            if not self._authed():
-                self._redirect("/login")
-                return
-            logout = '<a href="/logout" style="font-size:13px;color:#6b7480">Log out</a>' if APP_PASSWORD else ""
-            self._send(200, PAGE.replace("{{LOGOUT}}", logout).encode("utf-8"),
-                       "text/html; charset=utf-8")
-        else:
-            self._send(404, b"Not found", "text/plain")
-
-    def _handle_login(self):
-        ip = self._client_ip()
-        if too_many_fails(ip):
-            self._login_page("Too many attempts. Try again in 15 minutes.", 429)
-            return
-        length = min(int(self.headers.get("Content-Length", 0)), 4096)
-        form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
-        given = (form.get("password") or [""])[0]
-        if APP_PASSWORD and hmac.compare_digest(given.encode(), APP_PASSWORD.encode()):
-            with _fails_lock:
-                _fails.pop(ip, None)
-            self._redirect("/", self._cookie_header(make_session_cookie(),
-                                                     int(SESSION_HOURS * 3600)))
-        else:
-            record_fail(ip)
-            print(f"  ! Failed login from {ip}")
-            self._login_page("Wrong password.", 401)
-
-    def do_POST(self):
-        path = self.path.split("?")[0]
-        if path == "/login":
-            self._handle_login()
-            return
-        if not self._authed():
-            self._json({"error": "Not logged in"}, 401)
-            return
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length) or b"{}")
-            if path == "/api/layers":
-                self._json(self.api_layers(body))
-            elif path == "/api/download":
-                self.api_download(body)
-            else:
-                self._json({"error": "Unknown endpoint"}, 404)
-        except Exception as e:
-            print(f"  ! {e}")
-            try:
-                self._json({"error": str(e)}, 400)
-            except Exception:
-                pass
-
-    def api_layers(self, body):
-        url = (body.get("url") or "").strip()
-        if "gridics.com" not in url:
-            raise RuntimeError("Please paste a map.gridics.com or propzone.gridics.com URL.")
-        info = parse_map_url(url)
-        place, place_title = resolve_place(info)
-        state = info["state"] or place.split("-")[0]
-        layers = list_layers(place, state, info["city"])
-        if not layers:
-            raise RuntimeError("Gridics returned no layers for this place.")
-        url_set = set(info["url_layers"])
-        for l in layers:
-            l["inUrl"] = l["id"] in url_set
-            l["code"] = re.sub(r"^[a-z]{2}-city-land_use-", "", l["id"])
-        _layer_index.update({l["id"]: l for l in layers})
-        print(f"  Loaded {len(layers)} layers for {place}")
-        return {"place": place, "placeTitle": place_title, "state": state, "city": info["city"],
-                "layers": layers, "kinds": [KIND_ZONING, KIND_OVERLAY, KIND_OTHER, KIND_MZO]}
-
-    def api_download(self, body):
-        ids = body.get("ids") or []
-        if not ids:
-            raise RuntimeError("No layers selected.")
-        layers = [_layer_index.get(i) or {"id": i, "title": i, "kind": KIND_OTHER} for i in ids]
-        place, state = body.get("place"), body.get("state")
-        print(f"  Downloading {len(layers)} layer(s)...")
-        data, n, missing = make_zip(layers, place, state,
-                                    bool(body.get("explode")), bool(body.get("split")))
-        fname = f"{place}_{time.strftime('%Y%m%d_%H%M')}.zip"
-        print(f"  Done: {n} features -> {fname}")
-        self._send(200, data, "application/zip", {
-            "Content-Disposition": f'attachment; filename="{fname}"',
-            "X-Feature-Count": str(n), "X-Missing-Layers": str(len(missing)),
-            "Access-Control-Expose-Headers": "Content-Disposition, X-Feature-Count, X-Missing-Layers"})
-
-
-_layer_index = {}
+    do_GET = do_POST = do_HEAD = _serve
 
 
 def free_port(start):
@@ -873,7 +974,7 @@ def free_port(start):
 
 
 def main():
-    if SERVER_MODE:
+    if os.environ.get("PORT"):
         if not APP_PASSWORD:
             sys.exit("APP_PASSWORD is not set. Add it as an environment variable before going live.")
         host, port = "0.0.0.0", int(os.environ["PORT"])
@@ -882,17 +983,18 @@ def main():
 
     server = ThreadingHTTPServer((host, port), Handler)
     url = f"http://localhost:{port}"
+    local = not os.environ.get("PORT")
     print("=" * 56)
     print("  Gridics Zoning Downloader is running")
-    print(f"  Mode: {'server' if SERVER_MODE else 'local'}  |  "
+    print(f"  Mode: {'local' if local else 'server'}  |  "
           f"Password: {'on' if APP_PASSWORD else 'off'}  |  Port: {port}")
-    if not SERVER_MODE:
+    if local:
         print(f"  Open: {url}")
         print("  Press Ctrl+C to stop")
     if not HAS_PYSHP:
         print("  Note: 'pip install pyshp' to also get Shapefiles")
     print("=" * 56, flush=True)
-    if not SERVER_MODE:
+    if local:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
