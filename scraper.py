@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
 """
-Gridics/Propzone Data Scraper - local web app
-=========================================
-Run:      python scraper.py
-It opens  http://localhost:8765  in your browser.
+Geo Data Fetcher - multi-source GIS downloader (Built by Muhammad Junaid Baig)
+===========================================================
+Run locally:   python scraper.py      (opens http://localhost:8765)
+Live:          deployed on Vercel through app.py
 
-1. Paste a Gridics or PropZone map URL, e.g.
-     https://map.gridics.com/us/fl/miami-gardens
-     https://propzone.gridics.com/city/us/fl/broward-county/coral-springs
-2. Tick the layers you want (or use the Zoning / Overlays / All buttons)
-3. Click Download -> you get a ZIP with GeoJSON, CSV and Shapefile
+Sources (one tab each in the page):
+  * Gridics / PropZone   map.gridics.com, propzone.gridics.com
+  * CGIS                 cgis.com/cpal (?CLIENT=...) and cgis.com/publicmaps (?c=...)
+  * AxisGIS              www.axisgis.com/<Town>/ or a gisserverN.axisgis.com MapServer link
+  * CCGISC               maps.ccgisc.org/public/ (optionally #ViewName, e.g. #UrbanaZoningMap)
 
-Requirements (once):
-     pip install requests pyshp
-(pyshp is only needed for the Shapefile; without it you still get GeoJSON + CSV)
+The server fetches layer data and sends it to the browser in parts under 3.5 MB
+(Vercel limit). The browser builds GeoJSON, CSV, Shapefile and the ZIP.
 
-Stop the app with Ctrl+C in the CMD window.
+Requirements:  pip install -r requirements.txt
 
-Accounts (live version, e.g. Vercel)
-------------------------------------
-Set these environment variables in your hosting settings:
+Accounts (live version)
+-----------------------
     ADMIN_USER      your admin username (default: admin)
     ADMIN_PASSWORD  your admin password (APP_PASSWORD also works, for older setups)
-    USERS           teammate accounts, one per line or separated by ;
-                    Create each line on the Admin page after you log in.
+    USERS           teammate accounts, created on the Admin page
     SESSION_HOURS   how long a login lasts (default 12)
 Locally, with none of these set, the app opens without a login.
 """
@@ -44,8 +41,7 @@ import sys
 import threading
 import time
 import webbrowser
-import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -57,11 +53,9 @@ try:
 except ImportError:
     sys.exit("Missing package. Run:  pip install requests pyshp")
 
-try:
-    import shapefile  # pyshp
-    HAS_PYSHP = True
-except ImportError:
-    HAS_PYSHP = False
+import cgis     # CGIS CommunityPAL / publicmaps logic
+import axisgis  # AxisGIS (CAI Technologies) ArcGIS MapServer logic
+import ccgisc   # Champaign County GIS Consortium public map logic
 
 
 API = "https://pr1-api.gridics.com/api/ui-api"
@@ -80,6 +74,7 @@ SECRET_KEY = (os.environ.get("SECRET_KEY")
               or (hashlib.sha256(("gridics-app:" + (ADMIN_PASSWORD or USERS_RAW)).encode()).hexdigest()
                   if AUTH_ON else secrets.token_hex(32))).encode()
 MAX_RESPONSE = 4_300_000 if ON_VERCEL else None   # Vercel rejects responses over 4.5 MB
+PAGE_BYTES = 3_500_000 if ON_VERCEL else 40_000_000  # size of each data part sent to the browser
 SESSION_HOURS = float(os.environ.get("SESSION_HOURS", "12"))
 COOKIE = "gz_session"
 MAX_FAILS, FAIL_WINDOW = 8, 15 * 60          # 8 wrong passwords per 15 min per IP
@@ -97,9 +92,6 @@ HEADERS = {
     "Origin": "https://map.gridics.com",
     "Accept": "application/json, text/plain, */*",
 }
-
-WGS84_PRJ = ('GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,'
-             '298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]')
 
 
 # ============================================================================
@@ -363,94 +355,6 @@ def explode(geom):
     return [geom]
 
 
-FIELDS = ["zone_code", "zone_name", "title", "layer_type", "layer_id", "place_id", "area_acres"]
-
-
-def build_files(features, base):
-    """Return {filename: bytes} for GeoJSON, CSV and (if pyshp) Shapefile."""
-    files = {}
-    files[base + ".geojson"] = json.dumps(
-        {"type": "FeatureCollection", "features": features}).encode("utf-8")
-
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(FIELDS)
-    for f in features:
-        w.writerow([f["properties"].get(k, "") for k in FIELDS])
-    files[base + ".csv"] = ("﻿" + buf.getvalue()).encode("utf-8")
-
-    if HAS_PYSHP:
-        shp, shx, dbf = io.BytesIO(), io.BytesIO(), io.BytesIO()
-        sw = shapefile.Writer(shp=shp, shx=shx, dbf=dbf, shapeType=shapefile.POLYGON)
-        for name, size in (("zone_code", 50), ("zone_name", 150), ("title", 200),
-                           ("layer_type", 60), ("layer_id", 80), ("place_id", 40)):
-            sw.field(name, "C", size=size)
-        sw.field("area_acres", "N", size=18, decimal=3)
-        for f in features:
-            if f["geometry"]["type"] not in ("Polygon", "MultiPolygon"):
-                continue
-            sw.shape(f["geometry"])
-            sw.record(*[f["properties"].get(k, "") for k in FIELDS])
-        sw.close()
-        files[base + ".shp"] = shp.getvalue()
-        files[base + ".shx"] = shx.getvalue()
-        files[base + ".dbf"] = dbf.getvalue()
-        files[base + ".prj"] = WGS84_PRJ.encode()
-        files[base + ".cpg"] = b"UTF-8"
-    return files
-
-
-def safe_name(s):
-    return (re.sub(r"[^\w\-]+", "_", s).strip("_") or "layer")[:80]
-
-
-def make_zip(layers, place, state, do_explode, split):
-    def safe_fetch(l):
-        try:
-            return fetch_geometry(l["id"], state)
-        except Exception as e:
-            print(f"  ! {l['title']}: {e}")
-            return None
-
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        geoms = dict(zip([l["id"] for l in layers], ex.map(safe_fetch, layers)))
-
-    def feats_for(layer_list):
-        out = []
-        for l in layer_list:
-            g = geoms.get(l["id"])
-            if not g:
-                continue
-            props = make_props(l, place)
-            props["area_acres"] = area_acres(g)
-            for part in (explode(g) if do_explode else [g]):
-                p = dict(props)
-                if do_explode:
-                    p["area_acres"] = area_acres(part)
-                out.append({"type": "Feature", "properties": p, "geometry": part})
-        return out
-
-    missing = [l["title"] for l in layers if not geoms.get(l["id"])]
-    all_feats = feats_for(layers)
-    if not all_feats:
-        raise RuntimeError("Gridics returned no geometry for the selected layers.")
-
-    zbuf = io.BytesIO()
-    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, data in build_files(all_feats, f"{place}_selected_layers").items():
-            z.writestr(name, data)
-        if split:
-            for l in layers:
-                f = feats_for([l])
-                if f:
-                    for name, data in build_files(f, f"per_layer/{safe_name(l['title'])}").items():
-                        z.writestr(name, data)
-        if missing:
-            z.writestr("README_missing_layers.txt",
-                       "No geometry was returned for:\n" + "\n".join(missing))
-    return zbuf.getvalue(), len(all_feats), missing
-
-
 # ============================================================================
 # Web page
 # ============================================================================
@@ -458,17 +362,30 @@ def make_zip(layers, place, state, do_explode, split):
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gridics/Propzone Data Scraper</title>
+<title>Geo Data Fetcher</title>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --line:#e3e6ea; --text:#1d2430; --muted:#6b7480;
           --accent:#1f6feb; --accent-dark:#1858c4; --err:#c62828; --ok:#2e7d32; }
   * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-         background:var(--bg); color:var(--text); }
-  .wrap { max-width:900px; margin:0 auto; padding:28px 20px 60px; }
-  h1 { font-size:22px; margin:0 0 4px; }
-  .sub { color:var(--muted); margin:0 0 20px; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  .wrap { max-width:1080px; margin:0 auto; padding:20px 24px 60px; }
+  .userbar { text-align:right; font-size:13px; color:var(--muted); min-height:18px; }
+  .userbar:empty { display:none; }
+  .head { display:flex; justify-content:space-between; align-items:center; gap:20px; flex-wrap:wrap;
+          padding:10px 0 18px; border-bottom:1px solid var(--line); }
+  .brand h1 { font-size:26px; margin:0; letter-spacing:-.01em; }
+  .byline { color:var(--muted); font-size:14px; margin-top:2px; }
+  .tabs { display:flex; gap:4px; background:#e9edf2; padding:4px; border-radius:10px; flex-wrap:wrap; }
+  .tab { padding:8px 16px; border:none; border-radius:8px; background:none; cursor:pointer;
+         font-size:14px; color:var(--muted); }
+  .tab:hover { color:var(--text); background:rgba(255,255,255,.55); }
+  .tab.active { background:var(--card); color:var(--text); font-weight:600; box-shadow:0 1px 3px rgba(16,24,40,.12); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-top:16px; }
+  .search { max-width:760px; margin:48px auto 0; padding:24px 26px; box-shadow:0 2px 10px rgba(16,24,40,.05); }
+  .search h2 { font-size:17px; margin:0 0 14px; text-align:center; }
+  .search .hint { text-align:center; }
+  #status { text-align:center; }
+  @media (max-width:720px) { .head { flex-direction:column; align-items:flex-start; } .search { margin-top:24px; } }
   .row { display:flex; gap:8px; }
   input[type=text] { flex:1; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:14px; }
   button { padding:9px 14px; border:1px solid var(--line); border-radius:8px; background:#fff; cursor:pointer; font-size:13px; }
@@ -476,54 +393,62 @@ PAGE = r"""<!doctype html>
   button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
   button.primary:hover { background:var(--accent-dark); }
   button:disabled { opacity:.5; cursor:not-allowed; }
-  #status { margin-top:10px; min-height:20px; color:var(--muted); }
+  .hint { color:var(--muted); font-size:12px; margin-top:6px; }
+  #status { margin-top:12px; min-height:20px; color:var(--muted); white-space:pre-line; }
   #status.err { color:var(--err); } #status.ok { color:var(--ok); }
+  #status button { margin-left:6px; padding:3px 10px; }
   .toolbar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:12px; }
   .toolbar input { flex:1; min-width:160px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; }
   .group { margin-bottom:14px; }
   .group h3 { font-size:13px; margin:0 0 6px; display:flex; justify-content:space-between; align-items:center;
               color:var(--muted); text-transform:uppercase; letter-spacing:.03em; }
   .group h3 a { font-size:12px; color:var(--accent); cursor:pointer; text-transform:none; letter-spacing:0; margin-left:10px; }
-  .list { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:4px 12px; }
+  .list { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:4px 12px; }
   label.item { display:flex; gap:8px; align-items:flex-start; padding:5px 6px; border-radius:6px; cursor:pointer; }
   label.item:hover { background:#f3f5f8; }
   label.item input { margin-top:3px; }
-  .code { color:var(--muted); font-size:11px; display:block; }
+  .code { color:var(--muted); font-size:11px; display:block; word-break:break-all; }
   .tag { font-size:10px; background:#e8f0fe; color:var(--accent); border-radius:4px; padding:0 5px; margin-left:4px; }
-  .foot { display:flex; flex-wrap:wrap; gap:16px; align-items:center; justify-content:space-between; }
-  .opts label { margin-right:16px; color:var(--muted); }
-  #layersCard { display:none; }
+  .foot { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; justify-content:space-between; border-top:1px solid var(--line); padding-top:12px; }
+  .opts { display:flex; flex-direction:column; gap:4px; color:var(--muted); }
+  .opts .fmt label { margin-right:14px; }
+  #layersCard { display:none; margin-top:24px; }
   .meta { color:var(--muted); margin-bottom:12px; }
+  .meta b { color:var(--text); }
 </style></head>
 <body><div class="wrap">
-  <div style="display:flex;justify-content:space-between;align-items:baseline">
-    <h1>Gridics/Propzone Data Scraper</h1><span style="font-size:13px;color:#6b7480">{{USERBAR}}</span>
-  </div>
-  <p class="sub">Paste a Gridics or PropZone map link, choose layers, download GeoJSON, CSV and Shapefile.</p>
+  <div class="userbar">{{USERBAR}}</div>
+  <header class="head">
+    <div class="brand">
+      <h1>Geo Data Fetcher</h1>
+      <div class="byline">Built by Muhammad Junaid Baig</div>
+    </div>
+    <nav class="tabs" id="tabs"></nav>
+  </header>
 
-  <div class="card">
+  <section class="card search">
+    <h2 id="srcTitle"></h2>
     <div class="row">
-      <input type="text" id="url" placeholder="https://map.gridics.com/us/fl/miami-gardens" autofocus>
+      <input type="text" id="url" autofocus>
       <button class="primary" id="loadBtn">Load layers</button>
     </div>
+    <div class="hint" id="hint"></div>
     <div id="status"></div>
-  </div>
+  </section>
 
   <div class="card" id="layersCard">
     <div class="meta" id="meta"></div>
-    <div class="toolbar">
-      <button data-pick="zoning">Zoning districts</button>
-      <button data-pick="overlays">Overlays</button>
-      <button data-pick="url">On in my URL</button>
-      <button data-pick="all">All</button>
-      <button data-pick="none">None</button>
-      <input type="text" id="filter" placeholder="Filter layers...">
-    </div>
+    <div class="toolbar" id="toolbar"></div>
     <div id="groups"></div>
     <div class="foot">
       <div class="opts">
-        <label><input type="checkbox" id="explode"> Split districts into single polygons</label>
-        <label><input type="checkbox" id="split"> Also one file per layer</label>
+        <div class="fmt">Formats:
+          <label><input type="checkbox" id="fGeojson" checked> GeoJSON</label>
+          <label><input type="checkbox" id="fCsv" checked> CSV</label>
+          <label><input type="checkbox" id="fShp" checked> Shapefile</label>
+        </div>
+        <label><input type="checkbox" id="combine"> Also combine all selected layers into one file</label>
+        <label><input type="checkbox" id="explode"> Split multi-part shapes into single parts</label>
       </div>
       <button class="primary" id="dlBtn" disabled>Download (0)</button>
     </div>
@@ -531,162 +456,497 @@ PAGE = r"""<!doctype html>
 </div>
 
 <script>
-const $ = s => document.querySelector(s);
-let DATA = null;
-const selected = new Set();
+// ---------------------------------------------------------------------------
+// File writers: GeoJSON, CSV, Shapefile, ZIP. Run in the browser, no libraries.
+// ---------------------------------------------------------------------------
+const ENC = new TextEncoder();
 
-function status(msg, cls) { const s = $('#status'); s.textContent = msg; s.className = cls || ''; }
+function safeName(s) {
+  return String(s).replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'layer';
+}
+
+function toGeoJSON(name, features) {
+  return ENC.encode(JSON.stringify({ type: 'FeatureCollection', name, features }));
+}
+
+function csvCell(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object') v = JSON.stringify(v);
+  v = String(v);
+  return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+}
+
+function propKeys(features) {
+  const keys = new Map();
+  for (const f of features) for (const k of Object.keys(f.properties || {})) keys.set(k, true);
+  return [...keys.keys()];
+}
+
+function toCSV(features) {
+  const keys = propKeys(features);
+  const lines = [keys.concat(['geometry_type']).map(csvCell).join(',')];
+  for (const f of features) {
+    const p = f.properties || {};
+    lines.push(keys.map(k => csvCell(p[k])).concat([csvCell(f.geometry ? f.geometry.type : '')]).join(','));
+  }
+  return ENC.encode('﻿' + lines.join('\r\n'));
+}
+
+// ---- Shapefile ------------------------------------------------------------
+const WGS84_PRJ = 'GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],' +
+                  'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]';
+const FAMILY = { Point: 'points', MultiPoint: 'multipoints', LineString: 'lines',
+                 MultiLineString: 'lines', Polygon: 'polygons', MultiPolygon: 'polygons' };
+const SHP_TYPE = { points: 1, multipoints: 8, lines: 3, polygons: 5 };
+
+function ringArea(r) {          // > 0 counter-clockwise, < 0 clockwise
+  let a = 0;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) a += (r[j][0] - r[i][0]) * (r[j][1] + r[i][1]);
+  return a / 2;
+}
+function closeRing(r) {
+  const a = r[0], b = r[r.length - 1];
+  return (a[0] === b[0] && a[1] === b[1]) ? r : r.concat([a]);
+}
+function shpParts(g) {           // list of point arrays, rings oriented for Shapefile
+  if (g.type === 'LineString') return [g.coordinates];
+  if (g.type === 'MultiLineString') return g.coordinates;
+  const polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+  const parts = [];
+  for (const poly of polys) poly.forEach((ring, i) => {
+    if (!ring || ring.length < 3) return;
+    let r = closeRing(ring);
+    const cw = ringArea(r) < 0;
+    if ((i === 0 && !cw) || (i > 0 && cw)) r = r.slice().reverse();   // outer clockwise, holes ccw
+    parts.push(r);
+  });
+  return parts;
+}
+
+function bboxOf(points, box) {
+  for (const p of points) {
+    if (p[0] < box[0]) box[0] = p[0]; if (p[1] < box[1]) box[1] = p[1];
+    if (p[0] > box[2]) box[2] = p[0]; if (p[1] > box[3]) box[3] = p[1];
+  }
+  return box;
+}
+
+function shpRecordContent(family, g) {
+  if (family === 'points') {
+    const b = new DataView(new ArrayBuffer(20));
+    b.setInt32(0, 1, true); b.setFloat64(4, g.coordinates[0], true); b.setFloat64(12, g.coordinates[1], true);
+    return { bytes: new Uint8Array(b.buffer), box: [g.coordinates[0], g.coordinates[1], g.coordinates[0], g.coordinates[1]] };
+  }
+  if (family === 'multipoints') {
+    const pts = g.coordinates, box = bboxOf(pts, [Infinity, Infinity, -Infinity, -Infinity]);
+    const b = new DataView(new ArrayBuffer(40 + 16 * pts.length));
+    b.setInt32(0, 8, true); box.forEach((v, i) => b.setFloat64(4 + 8 * i, v, true));
+    b.setInt32(36, pts.length, true);
+    pts.forEach((p, i) => { b.setFloat64(40 + 16 * i, p[0], true); b.setFloat64(48 + 16 * i, p[1], true); });
+    return { bytes: new Uint8Array(b.buffer), box };
+  }
+  const parts = shpParts(g).filter(p => p.length);
+  const nPts = parts.reduce((n, p) => n + p.length, 0);
+  const box = [Infinity, Infinity, -Infinity, -Infinity];
+  parts.forEach(p => bboxOf(p, box));
+  const b = new DataView(new ArrayBuffer(44 + 4 * parts.length + 16 * nPts));
+  b.setInt32(0, SHP_TYPE[family], true); box.forEach((v, i) => b.setFloat64(4 + 8 * i, v, true));
+  b.setInt32(36, parts.length, true); b.setInt32(40, nPts, true);
+  let off = 44 + 4 * parts.length, idx = 0;
+  parts.forEach((p, i) => {
+    b.setInt32(44 + 4 * i, idx, true);
+    for (const pt of p) { b.setFloat64(off, pt[0], true); b.setFloat64(off + 8, pt[1], true); off += 16; }
+    idx += p.length;
+  });
+  return { bytes: new Uint8Array(b.buffer), box };
+}
+
+function shpHeader(type, fileBytes, box) {
+  const h = new DataView(new ArrayBuffer(100));
+  h.setInt32(0, 9994, false); h.setInt32(24, fileBytes / 2, false);
+  h.setInt32(28, 1000, true); h.setInt32(32, type, true);
+  box.forEach((v, i) => h.setFloat64(36 + 8 * i, isFinite(v) ? v : 0, true));
+  return new Uint8Array(h.buffer);
+}
+
+function dbfText(s, width) {
+  let b = ENC.encode(s);
+  if (b.length > width) {
+    let cut = width;
+    while (cut > 0 && (b[cut] & 0xC0) === 0x80) cut--;      // don't split a character
+    b = b.slice(0, cut);
+  }
+  return b;
+}
+
+function dbfFields(features) {
+  const used = new Set(), fields = [];
+  for (const key of propKeys(features).slice(0, 255)) {
+    let base = key.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 10) || 'FIELD', name = base, n = 1;
+    while (used.has(name.toUpperCase())) { const sfx = String(n++); name = base.slice(0, 10 - sfx.length) + sfx; }
+    used.add(name.toUpperCase());
+    const vals = features.map(f => (f.properties || {})[key]).filter(v => v !== null && v !== undefined && v !== '');
+    let type = 'C', len = 1, dec = 0;
+    if (vals.length && vals.every(v => typeof v === 'boolean')) { type = 'L'; len = 1; }
+    else if (vals.length && vals.every(v => typeof v === 'number' && isFinite(v))) {
+      dec = vals.every(Number.isInteger) ? 0 : 6;
+      len = Math.max(1, ...vals.map(v => v.toFixed(dec).length));
+      if (len > 19) { type = 'C'; dec = 0; } else type = 'N';
+    }
+    if (type === 'C') {
+      len = Math.min(254, Math.max(1, ...vals.map(v => ENC.encode(typeof v === 'object' ? JSON.stringify(v) : String(v)).length)));
+    }
+    fields.push({ key, name, type, len, dec });
+  }
+  return fields;
+}
+
+function toDBF(features) {
+  const fields = dbfFields(features);
+  const recLen = 1 + fields.reduce((n, f) => n + f.len, 0), hdrLen = 32 + 32 * fields.length + 1;
+  const buf = new Uint8Array(hdrLen + recLen * features.length + 1);
+  const dv = new DataView(buf.buffer), now = new Date();
+  buf[0] = 3; buf[1] = now.getFullYear() - 1900; buf[2] = now.getMonth() + 1; buf[3] = now.getDate();
+  dv.setUint32(4, features.length, true); dv.setUint16(8, hdrLen, true); dv.setUint16(10, recLen, true);
+  fields.forEach((f, i) => {
+    const o = 32 + 32 * i;
+    buf.set(ENC.encode(f.name), o);
+    buf[o + 11] = f.type.charCodeAt(0); buf[o + 16] = f.len; buf[o + 17] = f.dec;
+  });
+  buf[hdrLen - 1] = 0x0D;
+  let o = hdrLen;
+  for (const feat of features) {
+    buf.fill(0x20, o, o + recLen);
+    let c = o + 1;
+    const p = feat.properties || {};
+    for (const f of fields) {
+      const v = p[f.key];
+      if (v !== null && v !== undefined && v !== '') {
+        let b;
+        if (f.type === 'N') { const s = Number(v).toFixed(f.dec); b = ENC.encode(s.padStart(f.len, ' ')); }
+        else if (f.type === 'L') b = ENC.encode(v ? 'T' : 'F');
+        else b = dbfText(typeof v === 'object' ? JSON.stringify(v) : String(v), f.len);
+        buf.set(b.slice(0, f.len), c);
+      } else if (f.type === 'L') buf[c] = 0x3F;   // '?'
+      c += f.len;
+    }
+    o += recLen;
+  }
+  buf[o] = 0x1A;
+  return buf;
+}
+
+// Returns [{suffix, shp, shx, dbf}] - one set per geometry family in the layer.
+function toShapefiles(features) {
+  const groups = {};
+  for (const f of features) {
+    const fam = f.geometry && FAMILY[f.geometry.type];
+    if (fam) (groups[fam] = groups[fam] || []).push(f);
+  }
+  const fams = Object.keys(groups);
+  return fams.map(fam => {
+    const feats = groups[fam], recs = [], box = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const f of feats) { const r = shpRecordContent(fam, f.geometry); recs.push(r.bytes); bboxOf([[r.box[0], r.box[1]], [r.box[2], r.box[3]]], box); }
+    const shpLen = 100 + recs.reduce((n, r) => n + 8 + r.length, 0);
+    const shp = new Uint8Array(shpLen), shx = new Uint8Array(100 + 8 * recs.length);
+    const type = SHP_TYPE[fam];
+    shp.set(shpHeader(type, shpLen, box), 0); shx.set(shpHeader(type, shx.length, box), 0);
+    const sv = new DataView(shp.buffer), xv = new DataView(shx.buffer);
+    let off = 100;
+    recs.forEach((r, i) => {
+      sv.setInt32(off, i + 1, false); sv.setInt32(off + 4, r.length / 2, false);
+      shp.set(r, off + 8);
+      xv.setInt32(100 + 8 * i, off / 2, false); xv.setInt32(104 + 8 * i, r.length / 2, false);
+      off += 8 + r.length;
+    });
+    return { suffix: fams.length > 1 ? '_' + fam : '', shp, shx, dbf: toDBF(feats) };
+  });
+}
+
+// ---- ZIP --------------------------------------------------------------------
+const CRC_TABLE = (() => { const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t; })();
+function crc32(d) { let c = 0xFFFFFFFF; for (let i = 0; i < d.length; i++) c = CRC_TABLE[(c ^ d[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+
+async function deflateRaw(data) {
+  if (typeof CompressionStream === 'undefined') return null;
+  try {
+    const stream = new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch (e) { return null; }
+}
+
+// files: [{name, data: Uint8Array}] -> Blob
+async function makeZip(files) {
+  const parts = [], central = [];
+  let offset = 0;
+  const now = new Date();
+  const dtime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const ddate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  for (const f of files) {
+    const name = ENC.encode(f.name), crc = crc32(f.data);
+    let body = await deflateRaw(f.data), method = 8;
+    if (!body || body.length >= f.data.length) { body = f.data; method = 0; }
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
+    lh.setUint16(8, method, true); lh.setUint16(10, dtime, true); lh.setUint16(12, ddate, true);
+    lh.setUint32(14, crc, true); lh.setUint32(18, body.length, true); lh.setUint32(22, f.data.length, true);
+    lh.setUint16(26, name.length, true); lh.setUint16(28, 0, true);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true);
+    ch.setUint16(8, 0x0800, true); ch.setUint16(10, method, true); ch.setUint16(12, dtime, true);
+    ch.setUint16(14, ddate, true); ch.setUint32(16, crc, true); ch.setUint32(20, body.length, true);
+    ch.setUint32(24, f.data.length, true); ch.setUint16(28, name.length, true); ch.setUint32(42, offset, true);
+    parts.push(new Uint8Array(lh.buffer), name, body);
+    central.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + body.length;
+  }
+  const cdSize = central.reduce((n, p) => n + p.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, new Uint8Array(end.buffer)], { type: 'application/zip' });
+}
+
+// Adds GeoJSON / CSV / Shapefile for one set of features to `files`.
+function addLayerFiles(files, base, name, features, fmt) {
+  if (fmt.geojson) files.push({ name: base + '.geojson', data: toGeoJSON(name, features) });
+  if (fmt.csv) files.push({ name: base + '.csv', data: toCSV(features) });
+  if (fmt.shp) for (const s of toShapefiles(features)) {
+    const b = base + s.suffix;
+    files.push({ name: b + '.shp', data: s.shp }, { name: b + '.shx', data: s.shx },
+               { name: b + '.dbf', data: s.dbf }, { name: b + '.prj', data: ENC.encode(WGS84_PRJ) },
+               { name: b + '.cpg', data: ENC.encode('UTF-8') });
+  }
+}
+</script>
+<script>
+const SOURCES = {{SOURCES_JSON}};
+const $ = s => document.querySelector(s);
+const state = {};                 // per tab: {url, data, selected:Set, filter, combine}
+SOURCES.forEach(s => state[s.id] = { url: '', data: null, selected: new Set(), filter: '', combine: null });
+let current = SOURCES[0].id;
+try { const t = localStorage.getItem('gz_tab'); if (state[t]) current = t; } catch (e) {}
+let busy = false;
+
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function status(msg, cls) { const s = $('#status'); s.textContent = msg; s.className = cls || ''; }
+const src = id => SOURCES.find(s => s.id === id);
 
 async function post(path, body) {
-  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const r = await fetch(path, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
   if (r.status === 401) { location.href = '/login'; throw new Error('Session expired, please log in again.'); }
-  if (!r.ok) {
-    let msg = r.statusText;
-    try { msg = (await r.json()).error || msg; } catch (e) {}
-    throw new Error(msg);
-  }
-  return r;
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error((j && j.error) || r.statusText || 'Request failed');
+  return j;
 }
 
+// ---- tabs ------------------------------------------------------------------
+function renderTabs() {
+  $('#tabs').innerHTML = SOURCES.map(s =>
+    `<button class="tab ${s.id === current ? 'active' : ''}" data-tab="${s.id}">${esc(s.label)}</button>`).join('');
+}
+function switchTab(id) {
+  if (busy) return;
+  state[current].url = $('#url').value;
+  state[current].filter = $('#filter') ? $('#filter').value : '';
+  current = id;
+  try { localStorage.setItem('gz_tab', id); } catch (e) {}
+  const s = src(id), st = state[id];
+  $('#url').value = st.url; $('#url').placeholder = s.placeholder; $('#hint').textContent = s.hint;
+  $('#srcTitle').textContent = 'Fetch data from ' + s.label;
+  status('');
+  renderTabs(); renderLayers();
+}
+
+// ---- load ------------------------------------------------------------------
 async function loadLayers() {
   const url = $('#url').value.trim();
-  if (!url) { status('Paste a map URL first.', 'err'); return; }
-  $('#loadBtn').disabled = true;
-  $('#layersCard').style.display = 'none';
-  status('Connecting to Gridics and loading layers...');
+  if (!url) { status('Paste a map link first.', 'err'); return; }
+  const here = src(current);
+  const other = SOURCES.find(s => s.id !== current && url.includes(s.match));
+  if (!url.includes(here.match) && other) {
+    const st = $('#status'); st.className = 'err';
+    st.innerHTML = `This looks like a ${esc(other.label)} link.<button id="goOther">Open in the ${esc(other.label)} tab</button>`;
+    $('#goOther').onclick = () => { const u = $('#url').value; switchTab(other.id); $('#url').value = u; loadLayers(); };
+    return;
+  }
+  const tab = current, st = state[tab];
+  $('#loadBtn').disabled = true; busy = true;
+  status('Connecting and loading layers...');
   try {
-    DATA = await (await post('/api/layers', {url})).json();
-    selected.clear();
-    DATA.layers.forEach(l => { if (l.inUrl) selected.add(l.id); });
-    render();
-    $('#layersCard').style.display = 'block';
-    status(`Loaded ${DATA.layers.length} layers.`, 'ok');
+    const data = await post('/api/layers', { source: tab, url });
+    st.url = url; st.data = data; st.selected = new Set(); st.filter = ''; st.combine = data.combine;
+    data.layers.forEach(l => { if (l.inUrl) st.selected.add(l.id); });
+    if (tab === current) {
+      renderLayers();
+      status(`Loaded ${data.layers.length} layers.` + (data.notes && data.notes.length ? ' ' + data.notes.join(' ') : ''), 'ok');
+    }
   } catch (e) {
-    status('Error: ' + e.message, 'err');
-  } finally {
-    $('#loadBtn').disabled = false;
-  }
+    if (tab === current) status('Error: ' + e.message, 'err');
+  } finally { $('#loadBtn').disabled = false; busy = false; }
 }
 
-function render() {
-  const q = $('#filter').value.trim().toLowerCase();
+// ---- layer list --------------------------------------------------------------
+function matches(l, q) { return !q || l.title.toLowerCase().includes(q) || String(l.code).toLowerCase().includes(q) || String(l.group).toLowerCase().includes(q); }
+
+function renderLayers() {
+  const st = state[current], d = st.data;
+  if (!d) { $('#layersCard').style.display = 'none'; return; }
+  $('#layersCard').style.display = 'block';
+  $('#meta').innerHTML = `<b>${esc(d.title)}</b> · ${esc(d.subtitle || '')} · ${d.layers.length} layers`;
+  const quick = (d.quick || []).map((q, i) => `<button data-quick="${i}">${esc(q.label)}</button>`).join('');
+  $('#toolbar').innerHTML = quick + '<button data-pick="all">All</button><button data-pick="none">None</button>' +
+    `<input type="text" id="filter" placeholder="Filter layers..." value="${esc(st.filter)}">`;
+  $('#filter').addEventListener('input', () => { st.filter = $('#filter').value; renderList(); });
+  $('#combine').checked = st.combine === null ? !!d.combine : st.combine;
+  renderList();
+}
+
+function renderList() {
+  const st = state[current], d = st.data, q = st.filter.trim().toLowerCase();
   const groups = {};
-  DATA.layers.forEach(l => {
-    if (q && !(l.title.toLowerCase().includes(q) || l.code.toLowerCase().includes(q))) return;
-    (groups[l.kind] = groups[l.kind] || []).push(l);
-  });
-  $('#meta').textContent = `${DATA.placeTitle || DATA.city || ''}  ·  ${DATA.place}`;
+  d.layers.forEach(l => { if (matches(l, q)) (groups[l.group] = groups[l.group] || []).push(l); });
   let html = '';
-  DATA.kinds.forEach(kind => {
-    const items = groups[kind];
-    if (!items) return;
-    const nSel = items.filter(l => selected.has(l.id)).length;
-    html += `<div class="group"><h3><span>${esc(kind)} (${nSel}/${items.length})</span>
-      <span><a data-gall="${esc(kind)}">select all</a><a data-gnone="${esc(kind)}">clear</a></span></h3><div class="list">`;
-    items.forEach(l => {
-      html += `<label class="item"><input type="checkbox" data-id="${esc(l.id)}" ${selected.has(l.id) ? 'checked' : ''}>
-        <span>${esc(l.title)}${l.inUrl ? '<span class="tag">in URL</span>' : ''}<span class="code">${esc(l.code)}</span></span></label>`;
-    });
+  for (const g of d.groups) {
+    const items = groups[g];
+    if (!items) continue;
+    const nSel = items.filter(l => st.selected.has(l.id)).length;
+    html += `<div class="group"><h3><span>${esc(g)} (${nSel}/${items.length})</span>
+      <span><a data-gall="${esc(g)}">select all</a><a data-gnone="${esc(g)}">clear</a></span></h3><div class="list">`;
+    for (const l of items) {
+      html += `<label class="item"><input type="checkbox" data-id="${esc(l.id)}" ${st.selected.has(l.id) ? 'checked' : ''}>
+        <span>${esc(l.title)}${l.inUrl ? '<span class="tag">in URL</span>' : ''}${l.zoning ? '<span class="tag">zoning</span>' : ''}<span class="code">${esc(l.code)}</span></span></label>`;
+    }
     html += '</div></div>';
-  });
+  }
   $('#groups').innerHTML = html || '<p class="meta">No layers match the filter.</p>';
-  $('#dlBtn').textContent = `Download (${selected.size})`;
-  $('#dlBtn').disabled = selected.size === 0;
+  $('#dlBtn').textContent = `Download (${st.selected.size})`;
+  $('#dlBtn').disabled = st.selected.size === 0 || busy;
 }
 
-function pick(mode) {
-  if (mode === 'none') selected.clear();
-  else if (mode === 'all') DATA.layers.forEach(l => selected.add(l.id));
-  else {
-    selected.clear();
-    DATA.layers.forEach(l => {
-      if ((mode === 'zoning' && l.kind === DATA.kinds[0]) ||
-          (mode === 'overlays' && l.kind === DATA.kinds[1]) ||
-          (mode === 'url' && l.inUrl)) selected.add(l.id);
-    });
+// ---- download --------------------------------------------------------------
+async function fetchLayer(tab, d, layer, explode, onPart) {
+  let page = 0, pages = 1, note = null;
+  const feats = [];
+  while (page < pages) {
+    const j = await post('/api/features', { source: tab, meta: d.meta, layer: layer.payload, page, explode });
+    pages = j.pages; note = j.note;
+    for (const f of j.features) feats.push(f);
+    page++;
+    onPart(page, pages, feats.length);
   }
-  render();
-}
-
-function saveBlob(blob, name) {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-}
-
-async function requestZip(layers) {
-  const r = await fetch('/api/download', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ layers, place: DATA.place, state: DATA.state,
-                           explode: $('#explode').checked, split: $('#split').checked })});
-  if (r.status === 401) { location.href = '/login'; throw new Error('Session expired, please log in again.'); }
-  if (r.status === 413) return { tooLarge: true };
-  if (!r.ok) {
-    let msg = r.statusText;
-    try { msg = (await r.json()).error || msg; } catch (e) {}
-    throw new Error(msg);
-  }
-  const name = (r.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/);
-  return { blob: await r.blob(), name: name ? name[1] : 'gridics_layers.zip',
-           features: +(r.headers.get('X-Feature-Count') || 0),
-           missing: +(r.headers.get('X-Missing-Layers') || 0) };
+  return { features: feats, note };
 }
 
 async function download() {
-  const layers = DATA.layers.filter(l => selected.has(l.id))
-                            .map(l => ({ id: l.id, title: l.title, kind: l.kind }));
-  $('#dlBtn').disabled = true;
-  status(`Downloading ${layers.length} layer(s) from Gridics...`);
+  const tab = current, st = state[tab], d = st.data;
+  const layers = d.layers.filter(l => st.selected.has(l.id));
+  const fmt = { geojson: $('#fGeojson').checked, csv: $('#fCsv').checked, shp: $('#fShp').checked };
+  if (!fmt.geojson && !fmt.csv && !fmt.shp) { status('Choose at least one format.', 'err'); return; }
+  const explode = $('#explode').checked, combine = $('#combine').checked;
+  busy = true; $('#dlBtn').disabled = true; $('#loadBtn').disabled = true;
+  const results = [], failed = [], progress = {};
+  const show = () => status(`Downloading ${layers.length} layer(s)...\n` +
+    Object.entries(progress).map(([t, p]) => `• ${t}: ${p}`).join('\n'));
   try {
-    const res = await requestZip(layers);
-    if (!res.tooLarge) {
-      saveBlob(res.blob, res.name);
-      status(`Done: ${res.features} features saved to ${res.name}` +
-             (res.missing ? ` (${res.missing} layer(s) had no geometry, see README in the ZIP)` : ''), 'ok');
-      return;
+    let next = 0;
+    async function worker() {
+      while (next < layers.length) {
+        const l = layers[next++];
+        progress[l.title] = 'starting'; show();
+        try {
+          const r = await fetchLayer(tab, d, l, explode, (p, n, c) => {
+            progress[l.title] = n > 1 ? `part ${p} of ${n}, ${c.toLocaleString()} features` : `${c.toLocaleString()} features`;
+            show();
+          });
+          results.push({ layer: l, ...r });
+          progress[l.title] = `done, ${r.features.length.toLocaleString()} features`;
+        } catch (e) {
+          failed.push(`${l.title}: ${e.message}`);
+          progress[l.title] = 'failed';
+        }
+        show();
+      }
     }
-    // Too big for one file on this host: download one ZIP per layer instead
-    let ok = 0, failed = [];
-    for (let i = 0; i < layers.length; i++) {
-      status(`Selection is too large for one file. Downloading layer ${i + 1} of ${layers.length} as separate ZIPs...`);
-      try {
-        const one = await requestZip([layers[i]]);
-        if (one.tooLarge) { failed.push(layers[i].title + ' (too large)'); continue; }
-        saveBlob(one.blob, one.name); ok++;
-        await new Promise(r => setTimeout(r, 400));   // let the browser save each file
-      } catch (e) { failed.push(layers[i].title + ' (' + e.message + ')'); }
+    await Promise.all([worker(), worker()]);
+    if (!results.length) throw new Error('Nothing was downloaded.\n' + failed.join('\n'));
+
+    status('Building files...');
+    results.sort((a, b) => layers.indexOf(a.layer) - layers.indexOf(b.layer));
+    const folder = safeName(d.title), files = [];
+    const used = new Set();
+    for (const r of results) {
+      let n = safeName(r.layer.title), k = 2;
+      while (used.has(n)) n = safeName(r.layer.title) + '_' + k++;
+      used.add(n);
+      addLayerFiles(files, `${folder}/${n}`, r.layer.title, r.features, fmt);
     }
-    status(`Saved ${ok} ZIP file(s), one per layer.` + (failed.length ? ' Not saved: ' + failed.join(', ') : ''),
-           failed.length ? 'err' : 'ok');
+    if (combine && results.length > 1) {
+      const all = [];
+      for (const r of results) for (const f of r.features)
+        all.push({ type: 'Feature', geometry: f.geometry, properties: { layer: r.layer.title, ...(f.properties || {}) } });
+      addLayerFiles(files, `${folder}/_all_selected_layers`, d.title + ' - all layers', all, fmt);
+    }
+    const notes = results.filter(r => r.note).map(r => `${r.layer.title}: ${r.note}`);
+    const readme = [`Source: ${st.url}`, `Downloaded: ${new Date().toISOString()}`,
+      `Layers: ${results.length}`, 'Coordinates: WGS84 (EPSG:4326)', '']
+      .concat(notes.length ? ['Notes:', ...notes, ''] : [])
+      .concat(failed.length ? ['Not downloaded:', ...failed, ''] : []);
+    files.push({ name: `${folder}/README.txt`, data: ENC.encode(readme.join('\r\n')) });
+
+    const blob = await makeZip(files);
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const name = `${folder}_${results.length === 1 ? safeName(results[0].layer.title) : 'layers'}_${stamp}.zip`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    const total = results.reduce((n, r) => n + r.features.length, 0);
+    status(`Saved ${name} (${(blob.size / 1e6).toFixed(1)} MB, ${total.toLocaleString()} features).` +
+           (failed.length ? '\nNot downloaded:\n' + failed.join('\n') : ''), failed.length ? 'err' : 'ok');
   } catch (e) {
     status('Error: ' + e.message, 'err');
   } finally {
-    $('#dlBtn').disabled = selected.size === 0;
+    busy = false; $('#loadBtn').disabled = false; renderList();
   }
 }
 
+// ---- events ------------------------------------------------------------------
+$('#tabs').addEventListener('click', e => { const t = e.target.dataset.tab; if (t && t !== current) switchTab(t); });
 $('#loadBtn').onclick = loadLayers;
 $('#url').addEventListener('keydown', e => { if (e.key === 'Enter') loadLayers(); });
-$('#filter').addEventListener('input', render);
 $('#dlBtn').onclick = download;
-document.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => pick(b.dataset.pick));
+$('#combine').addEventListener('change', () => { state[current].combine = $('#combine').checked; });
+$('#toolbar').addEventListener('click', e => {
+  const st = state[current], d = st.data;
+  if (!d) return;
+  if (e.target.dataset.pick === 'all') d.layers.forEach(l => st.selected.add(l.id));
+  else if (e.target.dataset.pick === 'none') st.selected.clear();
+  else if (e.target.dataset.quick !== undefined) {
+    const q = d.quick[+e.target.dataset.quick];
+    st.selected.clear();
+    d.layers.forEach(l => { if ((q.group && l.group === q.group) || (q.inUrl && l.inUrl) || (q.zoning && l.zoning)) st.selected.add(l.id); });
+  } else return;
+  renderList();
+});
 $('#groups').addEventListener('change', e => {
-  const id = e.target.dataset.id;
+  const id = e.target.dataset.id, st = state[current];
   if (!id) return;
-  e.target.checked ? selected.add(id) : selected.delete(id);
-  render();
+  e.target.checked ? st.selected.add(id) : st.selected.delete(id);
+  renderList();
 });
 $('#groups').addEventListener('click', e => {
-  const k = e.target.dataset.gall || e.target.dataset.gnone;
-  if (!k) return;
-  const q = $('#filter').value.trim().toLowerCase();
-  DATA.layers.filter(l => l.kind === k &&
-      (!q || l.title.toLowerCase().includes(q) || l.code.toLowerCase().includes(q)))
-    .forEach(l => e.target.dataset.gall ? selected.add(l.id) : selected.delete(l.id));
-  render();
+  const g = e.target.dataset.gall || e.target.dataset.gnone, st = state[current];
+  if (!g) return;
+  const q = st.filter.trim().toLowerCase();
+  st.data.layers.filter(l => l.group === g && matches(l, q))
+    .forEach(l => e.target.dataset.gall ? st.selected.add(l.id) : st.selected.delete(l.id));
+  renderList();
 });
+switchTab(current);
 </script>
 </body></html>
 """
@@ -694,7 +954,7 @@ $('#groups').addEventListener('click', e => {
 LOGIN_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in - Gridics/Propzone Data Scraper</title>
+<title>Sign in - Geo Data Fetcher</title>
 <style>
   * { box-sizing:border-box; }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
@@ -709,7 +969,8 @@ LOGIN_PAGE = r"""<!doctype html>
 </style></head>
 <body>
 <form method="post" action="/login">
-  <h1>Gridics/Propzone Data Scraper</h1>
+  <h1>Geo Data Fetcher</h1>
+  <div style="color:#6b7480;font-size:13px;margin:-2px 0 14px">Built by Muhammad Junaid Baig</div>
   <p>Sign in with your username and password.</p>
   <div class="err">{{ERROR}}</div>
   <input type="text" name="username" placeholder="Username" autocomplete="username" autofocus required>
@@ -835,7 +1096,7 @@ def record_fail(ip):
 ADMIN_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Admin - Gridics/Propzone Data Scraper</title>
+<title>Admin - Geo Data Fetcher</title>
 <style>
   * { box-sizing:border-box; }
   body { margin:0; font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:#f6f7f9; color:#1d2430; }
@@ -1028,8 +1289,9 @@ def handle(req):
         if req.path in ("/", "/index.html"):
             if not user:
                 return _redirect("/login")
-            return _resp(200, PAGE.replace("{{USERBAR}}", _userbar(user)),
-                         "text/html; charset=utf-8")
+            page = (PAGE.replace("{{USERBAR}}", _userbar(user))
+                        .replace("{{SOURCES_JSON}}", json.dumps(sources_for_page()).replace("</", "<\\/")))
+            return _resp(200, page, "text/html; charset=utf-8")
         if req.path == "/admin":
             if not user:
                 return _redirect("/login")
@@ -1049,8 +1311,8 @@ def handle(req):
         body = json.loads(req.body or b"{}")
         if req.path == "/api/layers":
             return _json_resp(api_layers(body, user))
-        if req.path == "/api/download":
-            return api_download(body, user)
+        if req.path == "/api/features":
+            return api_features(body, user)
         if req.path == "/api/admin/new-user":
             if user["role"] != "admin":
                 return _json_resp({"error": "Admins only."}, 403)
@@ -1097,51 +1359,325 @@ def api_new_user(body):
     return {"line": line, "full": ";".join(others + [line]), "replaced": name in USERS}
 
 
-def api_layers(body, user):
-    url = (body.get("url") or "").strip()
+# ---------------------------------------------------------------------------
+# Sources. Each one turns a pasted link into a layer list, and a layer into
+# GeoJSON features (EPSG:4326).
+# ---------------------------------------------------------------------------
+
+def _round_geom(g):
+    if not g:
+        return g
+    if g.get("type") == "GeometryCollection":
+        return {"type": "GeometryCollection", "geometries": [_round_geom(x) for x in g.get("geometries", [])]}
+    if g.get("coordinates") is None:
+        return g
+    return {"type": g["type"], "coordinates": _round(g["coordinates"])}
+
+
+def gridics_layers(url):
     if "gridics.com" not in url:
-        raise RuntimeError("Please paste a map.gridics.com or propzone.gridics.com URL.")
+        raise RuntimeError("This tab is for map.gridics.com or propzone.gridics.com links.")
     info = parse_map_url(url)
     place, place_title = resolve_place(info)
     state = info["state"] or place.split("-")[0]
-    layers = list_layers(place, state, info["city"])
+    url_set = set(info["url_layers"])
+    layers = []
+    for l in list_layers(place, state, info["city"]):
+        layers.append({"id": l["id"], "title": l["title"], "group": l["kind"],
+                       "code": re.sub(r"^[a-z]{2}-city-land_use-", "", l["id"]),
+                       "inUrl": l["id"] in url_set,
+                       "payload": {"id": l["id"], "title": l["title"], "kind": l["kind"]}})
     if not layers:
         raise RuntimeError("Gridics returned no layers for this place.")
-    url_set = set(info["url_layers"])
-    for l in layers:
-        l["inUrl"] = l["id"] in url_set
-        l["code"] = re.sub(r"^[a-z]{2}-city-land_use-", "", l["id"])
-    print(f"  [{user['name']}] Loaded {len(layers)} layers for {place}", flush=True)
-    return {"place": place, "placeTitle": place_title, "state": state, "city": info["city"],
-            "layers": layers, "kinds": [KIND_ZONING, KIND_OVERLAY, KIND_OTHER, KIND_MZO]}
+    present = {l["group"] for l in layers}
+    return {"title": place_title or place, "subtitle": place,
+            "meta": {"place": place, "state": state},
+            "layers": layers,
+            "groups": [k for k in (KIND_ZONING, KIND_OVERLAY, KIND_OTHER, KIND_MZO) if k in present],
+            "quick": [{"label": "Zoning districts", "group": KIND_ZONING},
+                      {"label": "Overlays", "group": KIND_OVERLAY},
+                      {"label": "On in my URL", "inUrl": True}],
+            "combine": True, "notes": []}
 
 
-def api_download(body, user):
-    # The page sends the layer details it already has, so this works on serverless
-    # hosts where each request may run on a different copy of the app.
-    layers = []
-    for l in body.get("layers") or []:
-        if isinstance(l, dict) and l.get("id"):
-            layers.append({"id": str(l["id"]), "title": str(l.get("title") or l["id"]),
-                           "kind": l.get("kind") if l.get("kind") in KIND_ORDER else KIND_OTHER})
-    if not layers:
-        raise RuntimeError("No layers selected.")
-    place, state = str(body.get("place") or ""), str(body.get("state") or "")
+def gridics_fetch(meta, p):
+    place, state = str(meta.get("place") or ""), str(meta.get("state") or "")
     if not re.fullmatch(r"[a-z]{2}-state-place-[\w-]+", place) or not re.fullmatch(r"[a-z]{2}", state):
         raise RuntimeError("Invalid place. Load the layers again.")
-    print(f"  [{user['name']}] Downloading {len(layers)} layer(s) for {place}...", flush=True)
-    data, n, missing = make_zip(layers, place, state,
-                                bool(body.get("explode")), bool(body.get("split")))
+    layer = {"id": str(p.get("id") or ""), "title": str(p.get("title") or p.get("id") or ""),
+             "kind": p.get("kind") if p.get("kind") in KIND_ORDER else KIND_OTHER}
+    if not re.fullmatch(r"[\w.-]+", layer["id"]):
+        raise RuntimeError("Invalid layer id.")
+    g = fetch_geometry(layer["id"], state)
+    if not g:
+        return [], "Gridics returned no geometry for this layer."
+    props = make_props(layer, place)
+    props["area_acres"] = area_acres(g)
+    return [{"type": "Feature", "properties": props, "geometry": g}], None
+
+
+def cgis_layers(url):
+    try:
+        client = cgis.client_from_link(url)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    data = cgis.discover(client)
+    layers = []
+    for l in data["layers"]:
+        publicmaps = l.get("backend") == "publicmaps"
+        payload = {k: l.get(k) for k in ("key", "name", "group", "source", "class", "geometry",
+                                         "filter", "backend", "client", "dataset_id",
+                                         "timestamp", "columns")}
+        layers.append({"id": l["key"], "title": l["name"], "group": l["group"],
+                       "code": f"dataset {l['dataset_id']}" if publicmaps else l["class"],
+                       "inUrl": False, "payload": payload})
+    if not layers:
+        raise RuntimeError(f"No downloadable vector layers found for '{client}'.")
+    groups = list(dict.fromkeys(l["group"] for l in layers))
+    notes = []
+    if data.get("skipped_non_vector"):
+        notes.append(f"{len(data['skipped_non_vector'])} non-vector layers (imagery, basemaps) are not listed.")
+    viewer = "publicmaps" if layers[0]["payload"].get("backend") == "publicmaps" else "CommunityPAL"
+    return {"title": client, "subtitle": f"CGIS {viewer}", "meta": {"client": client},
+            "layers": layers, "groups": groups, "quick": [], "combine": False, "notes": notes}
+
+
+def cgis_fetch(meta, p):
+    client = str(meta.get("client") or "").strip()
+    if not client or len(client) > 120:
+        raise RuntimeError("Invalid CGIS client. Load the layers again.")
+    if p.get("backend") == "publicmaps":
+        try:
+            dataset_id = int(p.get("dataset_id"))
+        except (TypeError, ValueError):
+            raise RuntimeError("Invalid CGIS dataset.")
+        cols = p.get("columns") if isinstance(p.get("columns"), dict) else {}
+        layer = {"client": client, "dataset_id": dataset_id, "timestamp": p.get("timestamp"),
+                 "columns": {str(k): str(v) for k, v in cols.items()}}
+        feats, note = cgis.fetch_layer_publicmaps(layer)
+    else:
+        layer = {k: str(p.get(k) or "") for k in ("source", "class", "geometry", "filter")}
+        if not layer["source"].startswith("Library://") or not layer["class"] or len(layer["filter"]) > 4000:
+            raise RuntimeError("Invalid CGIS layer. Load the layers again.")
+        sid = cgis.new_session(client)
+        feats, note = cgis.fetch_layer(sid, layer)
+    for f in feats:
+        f["geometry"] = _round_geom(f.get("geometry"))
+    return feats, note
+
+
+def axisgis_layers(url):
+    try:
+        slug, ms = axisgis.parse_input(url)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    axisgis.get_token(slug)            # fails early with a clear message for an unknown town
+    services = [ms] if ms else axisgis.find_mapservers(slug)
+    layers = []
+    for svc in services:
+        svc_name = svc.rstrip("/").split("/")[-2]
+        for l in axisgis.list_layers(svc, slug):
+            group = l["group"] if len(services) == 1 else f"{svc_name} / {l['group']}"
+            layers.append({"id": f"{svc}#{l['id']}", "title": l["name"], "group": group,
+                           "code": f"layer {l['id']} · {l['geometry']}", "inUrl": False,
+                           "zoning": l["zoning"],
+                           "payload": {"ms": svc, "layer_id": l["id"], "name": l["name"]}})
+    if not layers:
+        raise RuntimeError(f"No downloadable layers found for '{slug}'.")
+    return {"title": slug, "subtitle": "AxisGIS · " + ", ".join(s.rstrip("/").split("/")[-2] for s in services),
+            "meta": {"slug": slug}, "layers": layers,
+            "groups": list(dict.fromkeys(l["group"] for l in layers)),
+            "quick": [{"label": "Zoning-like layers", "zoning": True}] if any(l["zoning"] for l in layers) else [],
+            "combine": False, "notes": []}
+
+
+def axisgis_fetch(meta, p):
+    slug = str(meta.get("slug") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{2,60}", slug):
+        raise RuntimeError("Invalid AxisGIS town. Load the layers again.")
+    ms = str(p.get("ms") or "")
+    host = urlparse(ms).netloc
+    # only ever query AxisGIS servers, for this town
+    if (not ms.startswith("https://") or not axisgis.is_axisgis_host(host)
+            or f"/rest/services/{slug.lower()}/" not in ms.lower() or not ms.lower().endswith("/mapserver")):
+        raise RuntimeError("Invalid AxisGIS layer. Load the layers again.")
+    try:
+        layer_id = int(p.get("layer_id"))
+    except (TypeError, ValueError):
+        raise RuntimeError("Invalid AxisGIS layer id.")
+    feats, note = axisgis.fetch_layer(ms, layer_id, slug)
+    for f in feats:
+        f["geometry"] = _round_geom(f.get("geometry"))
+    return feats, note
+
+
+def ccgisc_layers(url):
+    try:
+        hash_name = ccgisc.check_link(url)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    results, preselect, views, failed = ccgisc.list_all(url)
+    layers = []
+    for svc, svc_layers, _err in results:
+        for l in svc_layers:
+            layers.append({"id": f"{svc['url']}#{l['id']}", "title": l["name"], "group": svc["label"],
+                           "code": f"layer {l['id']} · {l['geometry']}",
+                           "inUrl": svc["url"] in preselect,
+                           "zoning": ccgisc.is_zoning(svc["label"] + " " + l["name"]),
+                           "payload": {"url": svc["url"], "layer_id": l["id"], "name": l["name"]}})
+    if not layers:
+        raise RuntimeError("No downloadable layers found on the CCGISC map.")
+    notes = []
+    if hash_name and not preselect:
+        notes.append(f"View '#{hash_name}' was not found, so nothing is preselected.")
+    if failed:
+        notes.append(f"{len(failed)} service(s) did not respond: {', '.join(failed)}.")
+    if views and not hash_name:
+        notes.append("Tip: add a view to the link to preselect it, e.g. #" + views[0] + ".")
+    quick = []
+    if preselect:
+        quick.append({"label": f"View #{hash_name}", "inUrl": True})
+    if any(l["zoning"] for l in layers):
+        quick.append({"label": "Zoning layers", "zoning": True})
+    return {"title": "Champaign County GIS" + (f" · #{hash_name}" if hash_name else ""),
+            "subtitle": f"CCGISC · {len(results)} services", "meta": {},
+            "layers": layers, "groups": list(dict.fromkeys(l["group"] for l in layers)),
+            "quick": quick, "combine": False, "notes": notes}
+
+
+def ccgisc_fetch(meta, p):
+    svc = str(p.get("url") or "")
+    if not ccgisc.allowed_service(svc):          # only services listed on the public map
+        raise RuntimeError("Invalid CCGISC layer. Load the layers again.")
+    try:
+        layer_id = int(p.get("layer_id"))
+    except (TypeError, ValueError):
+        raise RuntimeError("Invalid CCGISC layer id.")
+    feats, note = ccgisc.fetch_layer(svc, layer_id)
+    for f in feats:
+        f["geometry"] = _round_geom(f.get("geometry"))
+    return feats, note
+
+
+SOURCES = {
+    "gridics": {"label": "Gridics / PropZone", "layers": gridics_layers, "fetch": gridics_fetch,
+                "match": "gridics.com",
+                "placeholder": "https://map.gridics.com/us/fl/miami-gardens",
+                "hint": "Paste a map.gridics.com or propzone.gridics.com link."},
+    "cgis": {"label": "CGIS", "layers": cgis_layers, "fetch": cgis_fetch,
+             "match": "cgis.com",
+             "placeholder": "https://cgis.com/cpal/Default.aspx?CLIENT=Tay%20Valley",
+             "hint": "Paste a cgis.com/cpal link (with CLIENT=...) or a cgis.com/publicmaps link (with c=...)."},
+    "axisgis": {"label": "AxisGIS", "layers": axisgis_layers, "fetch": axisgis_fetch,
+                "match": "axisgis.com",
+                "placeholder": "https://www.axisgis.com/AttleboroMA/",
+                "hint": "Paste the town's AxisGIS link (www.axisgis.com/<Town>/) or its MapServer link."},
+    "ccgisc": {"label": "CCGISC", "layers": ccgisc_layers, "fetch": ccgisc_fetch,
+               "match": "ccgisc.org",
+               "placeholder": "https://maps.ccgisc.org/public/#UrbanaZoningMap",
+               "hint": "Paste the Champaign County public map link. Add a view such as #UrbanaZoningMap "
+                       "to preselect it (all services on the map are listed either way)."},
+}
+
+
+def sources_for_page():
+    return [{"id": k, "label": v["label"], "match": v["match"], "placeholder": v["placeholder"],
+             "hint": v["hint"]} for k, v in SOURCES.items()]
+
+
+# ---------------------------------------------------------------------------
+# API
+# ---------------------------------------------------------------------------
+
+def api_layers(body, user):
+    src = str(body.get("source") or "")
+    if src not in SOURCES:
+        raise RuntimeError("Unknown source.")
+    url = (body.get("url") or "").strip()
+    if not url:
+        raise RuntimeError("Paste a map link first.")
+    out = SOURCES[src]["layers"](url)
+    out["source"] = src
+    print(f"  [{user['name']}] {src}: {len(out['layers'])} layers for {out['title']}", flush=True)
+    return out
+
+
+def explode_features(feats):
+    out = []
+    for f in feats:
+        g = f.get("geometry")
+        if g and g.get("type", "").startswith("Multi"):
+            single = g["type"][5:]
+            for c in g["coordinates"]:
+                part = {"type": single, "coordinates": c}
+                props = dict(f.get("properties") or {})
+                if "area_acres" in props and single == "Polygon":
+                    props["area_acres"] = area_acres(part)
+                out.append({"type": "Feature", "properties": props, "geometry": part})
+        else:
+            out.append(f)
+    return out
+
+
+def paginate(feats):
+    pages, size = [[]], 0
+    for f in feats:
+        n = len(json.dumps(f, separators=(",", ":"))) + 1
+        if pages[-1] and size + n > PAGE_BYTES:
+            pages.append([])
+            size = 0
+        pages[-1].append(f)
+        size += n
+    return pages
+
+
+_cache = OrderedDict()          # recently downloaded layers, so later parts are fast
+_cache_lock = threading.Lock()
+CACHE_TTL, CACHE_MAX = 15 * 60, 4
+
+
+def get_pages(src, meta, payload, do_explode):
+    key = hashlib.sha256(json.dumps([src, meta, payload, do_explode], sort_keys=True,
+                                    default=str).encode()).hexdigest()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and time.time() - hit["t"] < CACHE_TTL:
+            _cache.move_to_end(key)
+            return hit, False
+    feats, note = SOURCES[src]["fetch"](meta, payload)
+    if do_explode:
+        feats = explode_features(feats)
+    entry = {"t": time.time(), "pages": paginate(feats), "total": len(feats), "note": note}
+    with _cache_lock:
+        _cache[key] = entry
+        while len(_cache) > CACHE_MAX:
+            _cache.popitem(last=False)
+    return entry, True
+
+
+def api_features(body, user):
+    src = str(body.get("source") or "")
+    if src not in SOURCES:
+        raise RuntimeError("Unknown source.")
+    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+    payload = body.get("layer") if isinstance(body.get("layer"), dict) else {}
+    try:
+        page = int(body.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    entry, fresh = get_pages(src, meta, payload, bool(body.get("explode")))
+    if fresh:
+        print(f"  [{user['name']}] {src}: {payload.get('title') or payload.get('name')} -> "
+              f"{entry['total']} features in {len(entry['pages'])} part(s)", flush=True)
+    if not 0 <= page < len(entry["pages"]):
+        raise RuntimeError("Invalid part number.")
+    data = json.dumps({"page": page, "pages": len(entry["pages"]), "total": entry["total"],
+                       "note": entry["note"], "features": entry["pages"][page]},
+                      separators=(",", ":"))
     if MAX_RESPONSE and len(data) > MAX_RESPONSE:
-        print(f"  ZIP is {len(data) / 1e6:.1f} MB, too large for one response", flush=True)
-        return _json_resp({"error": "too_large", "size": len(data)}, 413)
-    suffix = safe_name(layers[0]["title"]) if len(layers) == 1 else "selected"
-    fname = f"{place}_{suffix}_{time.strftime('%Y%m%d_%H%M')}.zip"
-    print(f"  Done: {n} features -> {fname}", flush=True)
-    return _resp(200, data, "application/zip", {
-        "Content-Disposition": f'attachment; filename="{fname}"',
-        "X-Feature-Count": str(n), "X-Missing-Layers": str(len(missing)),
-        "Access-Control-Expose-Headers": "Content-Disposition, X-Feature-Count, X-Missing-Layers"})
+        raise RuntimeError(f"One shape in this layer is {len(data) / 1e6:.1f} MB, too large for the "
+                           "online version. Download this layer with the local version (python scraper.py).")
+    return _resp(200, data, "application/json")
 
 
 # ---------------------------------------------------------------------------
@@ -1211,14 +1747,12 @@ def main():
     url = f"http://localhost:{port}"
     local = not os.environ.get("PORT")
     print("=" * 56)
-    print("  Gridics/Propzone Data Scraper is running")
+    print("  Geo Data Fetcher is running")
     print(f"  Mode: {'local' if local else 'server'}  |  "
           f"Login: {f'on, {len(USERS)} account(s)' if AUTH_ON else 'off'}  |  Port: {port}")
     if local:
         print(f"  Open: {url}")
         print("  Press Ctrl+C to stop")
-    if not HAS_PYSHP:
-        print("  Note: 'pip install pyshp' to also get Shapefiles")
     print("=" * 56, flush=True)
     if local:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
