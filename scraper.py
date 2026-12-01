@@ -10,6 +10,7 @@ Sources (one tab each in the page):
   * CGIS                 cgis.com/cpal (?CLIENT=...) and cgis.com/publicmaps (?c=...)
   * AxisGIS              www.axisgis.com/<Town>/ or a gisserverN.axisgis.com MapServer link
   * CCGISC               maps.ccgisc.org/public/ (optionally #ViewName, e.g. #UrbanaZoningMap)
+  * GeoViewer            <city>.geoviewer.io (planning layers only; cities set up in geoviewer_cities.json)
 
 The server fetches layer data and sends it to the browser in parts under 3.5 MB
 (Vercel limit). The browser builds GeoJSON, CSV, Shapefile and the ZIP.
@@ -56,6 +57,7 @@ except ImportError:
 import cgis     # CGIS CommunityPAL / publicmaps logic
 import axisgis  # AxisGIS (CAI Technologies) ArcGIS MapServer logic
 import ccgisc   # Champaign County GIS Consortium public map logic
+import geoviewer  # GeoViewer (geoviewer.io) planning layers from Mapbox tiles
 
 
 API = "https://pr1-api.gridics.com/api/ui-api"
@@ -1559,6 +1561,65 @@ def ccgisc_fetch(meta, p):
     return feats, note
 
 
+def geoviewer_layers(url):
+    cities = geoviewer.load_cities()
+    try:
+        if "api.mapbox.com" in url:                     # one-off: F12 tileset link
+            tilesets, token = geoviewer.parse_mapbox_link(url)
+            slug, name = None, "GeoViewer map"
+        else:
+            slug = geoviewer.city_from_link(url)
+            if slug not in cities:
+                raise RuntimeError(
+                    f"'{slug}' isn't set up yet. Each GeoViewer city needs a one-time setup: open "
+                    f"https://{slug}.geoviewer.io/ , press F12 > Network, filter 'api.mapbox.com/v4', copy any of those "
+                    "requests and paste it here to use it now. To save it for everyone, add the "
+                    "tileset ids to geoviewer_cities.json (see README).")
+            tilesets, name, token = cities[slug]["tilesets"], cities[slug]["name"], geoviewer.get_token(slug)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    bbox = geoviewer.city_bbox(tilesets, token)
+    found = geoviewer.planning_layers(tilesets, token)
+    if not found:
+        raise RuntimeError("No planning layers (zoning, overlays, plans) found in this map.")
+    layers = [{"id": f"{l['tileset']}#{l['name']}", "title": l["name"], "group": "Planning layers",
+               "code": f"{len(l['fields'])} fields", "inUrl": False,
+               "zoning": bool(geoviewer.ZONING_LIKE_RE.search(l["name"])),
+               "payload": {"tileset": l["tileset"], "layer": l["name"]}} for l in found]
+    notes = ["Only planning layers are listed; downloads take 1-2 minutes because shapes are rebuilt from map tiles. "
+             "Some cities keep zoning for specific plan areas in a separate layer (e.g. SPA_LandUse): "
+             "'Zoning + specific plans' selects both."]
+    if not slug:
+        notes.append('To save this map for everyone, add its tilesets to geoviewer_cities.json: '
+                     + json.dumps({"tilesets": tilesets}))
+    return {"title": name, "subtitle": "GeoViewer · " + (f"{slug}.geoviewer.io" if slug else "custom tilesets"),
+            "meta": {"slug": slug, "tilesets": tilesets, "token": None if slug else token},
+            "layers": layers, "groups": ["Planning layers"],
+            "quick": [{"label": "Zoning + specific plans", "zoning": True}], "combine": False, "notes": notes}
+
+
+def geoviewer_fetch(meta, p):
+    slug = meta.get("slug")
+    if slug:                                              # a saved city: use the saved tilesets only
+        cities = geoviewer.load_cities()
+        if slug not in cities:
+            raise RuntimeError("Unknown GeoViewer city. Load the layers again.")
+        tilesets, token = cities[slug]["tilesets"], geoviewer.get_token(slug)
+    else:
+        tilesets = [t for t in meta.get("tilesets") or [] if geoviewer.TILESET_RE.fullmatch(str(t))]
+        token = str(meta.get("token") or "")
+        if not tilesets or not geoviewer.TOKEN_RE.fullmatch(token):
+            raise RuntimeError("Invalid GeoViewer map. Load the layers again.")
+    tileset, layer = str(p.get("tileset") or ""), str(p.get("layer") or "")
+    if tileset not in tilesets or not geoviewer.PLANNING_RE.search(layer):
+        raise RuntimeError("Only planning layers of this city can be downloaded.")
+    bbox = geoviewer.city_bbox(tilesets, token)           # always the city's own area
+    feats, note = geoviewer.fetch_layer(tileset, layer, bbox, token)
+    for f in feats:
+        f["geometry"] = _round_geom(f.get("geometry"))
+    return feats, note
+
+
 SOURCES = {
     "gridics": {"label": "Gridics / PropZone", "layers": gridics_layers, "fetch": gridics_fetch,
                 "match": "gridics.com",
@@ -1577,6 +1638,11 @@ SOURCES = {
                "placeholder": "https://maps.ccgisc.org/public/#UrbanaZoningMap",
                "hint": "Paste the Champaign County public map link. Add a view such as #UrbanaZoningMap "
                        "to preselect it (all services on the map are listed either way)."},
+    "geoviewer": {"label": "GeoViewer", "layers": geoviewer_layers, "fetch": geoviewer_fetch,
+                  "match": "geoviewer.io",
+                  "placeholder": "https://elmonte.geoviewer.io/",
+                  "hint": "Paste a GeoViewer city link. Only planning layers (zoning, overlays, plans) are offered. "
+                          "Cities are set up once in geoviewer_cities.json."},
 }
 
 
@@ -1667,7 +1733,7 @@ def api_features(body, user):
         page = 0
     entry, fresh = get_pages(src, meta, payload, bool(body.get("explode")))
     if fresh:
-        print(f"  [{user['name']}] {src}: {payload.get('title') or payload.get('name')} -> "
+        print(f"  [{user['name']}] {src}: {payload.get('title') or payload.get('name') or payload.get('layer')} -> "
               f"{entry['total']} features in {len(entry['pages'])} part(s)", flush=True)
     if not 0 <= page < len(entry["pages"]):
         raise RuntimeError("Invalid part number.")

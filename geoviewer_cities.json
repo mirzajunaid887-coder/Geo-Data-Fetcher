@@ -1,0 +1,7 @@
+{
+  "_help": "GeoViewer cities set up for the GeoViewer tab. Key = the city part of the link (elmonte for https://elmonte.geoviewer.io/). tilesets = the ids from the api.mapbox.com/v4/....json request in F12 > Network (leave out the mapbox.* ones). Only planning layers inside them are ever offered.",
+  "elmonte": {
+    "name": "El Monte, CA",
+    "tilesets": ["arethasamuel.0vhkxg1a", "arethasamuel.e7d25b44_GV10_prod"]
+  }
+}

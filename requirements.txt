@@ -1,3 +1,5 @@
 requests>=2.28
 geobuf>=2.0
 pyproj>=3.6
+mapbox-vector-tile>=2.0
+shapely>=2.0
