@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Geo Data Fetcher - multi-source GIS downloader (Built by Muhammad Junaid Baig)
+Geo Data Fetcher - multi-source GIS downloader (by Muhammad Junaid Baig)
 ===========================================================
 Run locally:   python scraper.py      (opens http://localhost:8765)
 Live:          deployed on Vercel through app.py
@@ -11,6 +11,8 @@ Sources (one tab each in the page):
   * AxisGIS              www.axisgis.com/<Town>/ or a gisserverN.axisgis.com MapServer link
   * CCGISC               maps.ccgisc.org/public/ (optionally #ViewName, e.g. #UrbanaZoningMap)
   * GeoViewer            <city>.geoviewer.io (planning layers only; cities set up in geoviewer_cities.json)
+  * MapGeo               <town>.mapgeo.io (any dataset link; vector layers rebuilt from map tiles)
+  * ArcGIS Online        <org>.maps.arcgis.com apps / web maps, Enterprise portals, FeatureServer/MapServer links
 
 The server fetches layer data and sends it to the browser in parts under 3.5 MB
 (Vercel limit). The browser builds GeoJSON, CSV, Shapefile and the ZIP.
@@ -58,6 +60,8 @@ import cgis     # CGIS CommunityPAL / publicmaps logic
 import axisgis  # AxisGIS (CAI Technologies) ArcGIS MapServer logic
 import ccgisc   # Champaign County GIS Consortium public map logic
 import geoviewer  # GeoViewer (geoviewer.io) planning layers from Mapbox tiles
+import mapgeo     # MapGeo (<town>.mapgeo.io) layers from CARTO vector tiles
+import arcgisonline  # ArcGIS Online / Enterprise apps and web maps (REST /query)
 
 
 API = "https://pr1-api.gridics.com/api/ui-api"
@@ -423,7 +427,7 @@ PAGE = r"""<!doctype html>
   <header class="head">
     <div class="brand">
       <h1>Geo Data Fetcher</h1>
-      <div class="byline">Built by Muhammad Junaid Baig</div>
+      <div class="byline">Muhammad Junaid Baig</div>
     </div>
     <nav class="tabs" id="tabs"></nav>
   </header>
@@ -972,7 +976,7 @@ LOGIN_PAGE = r"""<!doctype html>
 <body>
 <form method="post" action="/login">
   <h1>Geo Data Fetcher</h1>
-  <div style="color:#6b7480;font-size:13px;margin:-2px 0 14px">Built by Muhammad Junaid Baig</div>
+  <div style="color:#6b7480;font-size:13px;margin:-2px 0 14px">Muhammad Junaid Baig</div>
   <p>Sign in with your username and password.</p>
   <div class="err">{{ERROR}}</div>
   <input type="text" name="username" placeholder="Username" autocomplete="username" autofocus required>
@@ -1620,6 +1624,78 @@ def geoviewer_fetch(meta, p):
     return feats, note
 
 
+def mapgeo_layers(url):
+    try:
+        title, (site, dataset), found, notes, from_link = mapgeo.list_layers(url)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    if not found:
+        raise RuntimeError("No downloadable layers found on this MapGeo map.")
+    layers = [{"id": l["id"], "title": l["title"], "group": l["group"],
+               "code": f"table {l['index'] + 1}", "inUrl": l["in_url"], "zoning": l["zoning"],
+               "payload": {"template": l["template"], "index": l["index"], "title": l["title"]}}
+              for l in found]
+    notes = ["Shapes are rebuilt from map tiles, so downloads take a few seconds to a minute."] + notes
+    quick = []
+    if any(l["inUrl"] for l in layers):
+        quick.append({"label": "Layers in link", "inUrl": True})
+    if any(l["zoning"] for l in layers):
+        quick.append({"label": "Zoning layers", "zoning": True})
+    return {"title": title, "subtitle": f"MapGeo · dataset {dataset}",
+            "meta": {"site": site, "dataset": dataset},
+            "layers": layers, "groups": list(dict.fromkeys(l["group"] for l in layers)),
+            "quick": quick, "combine": False, "notes": notes}
+
+
+def mapgeo_fetch(meta, p):
+    site, dataset = str(meta.get("site") or ""), str(meta.get("dataset") or "")
+    template = str(p.get("template") or "")
+    try:
+        index = int(p.get("index"))
+    except (TypeError, ValueError):
+        raise RuntimeError("Invalid MapGeo layer.")
+    if not mapgeo.TEMPLATE_RE.fullmatch(template):
+        raise RuntimeError("Invalid MapGeo layer. Load the layers again.")
+    feats, note = mapgeo.fetch_layer(site, dataset, template, index)   # checks the site's own config
+    for f in feats:
+        f["geometry"] = _round_geom(f.get("geometry"))
+    return feats, note
+
+
+def arcgis_layers(url):
+    try:
+        res = arcgisonline.resolve(url)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    if not res["layers"]:
+        raise RuntimeError("No downloadable layers found on this map. " + " ".join(res["notes"]))
+    layers = []
+    for l in res["layers"]:
+        count = (f"{l['count']:,} feature" + ("" if l["count"] == 1 else "s")
+                 if isinstance(l.get("count"), int) else "stored in the map")
+        layers.append({"id": l["key"], "title": l["title"], "group": l["group"],
+                       "code": f"{l['geometry']} · {count}" + (" · map area only" if l["big"] else ""),
+                       "inUrl": False, "zoning": l["zoning"],
+                       "payload": {"key": l["key"], "title": l["title"]}})
+    quick = [{"label": "Zoning-like layers", "zoning": True}] if any(l["zoning"] for l in layers) else []
+    return {"title": res["title"], "subtitle": "ArcGIS", "meta": {"link": url},
+            "layers": layers, "groups": list(dict.fromkeys(l["group"] for l in layers)),
+            "quick": quick, "combine": False, "notes": res["notes"]}
+
+
+def arcgis_fetch(meta, p):
+    link, key = str(meta.get("link") or ""), str(p.get("key") or "")
+    if not link or not key:
+        raise RuntimeError("Invalid ArcGIS layer. Load the layers again.")
+    try:
+        feats, note = arcgisonline.fetch_layer(link, key)   # only layers listed by that map
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    for f in feats:
+        f["geometry"] = _round_geom(f.get("geometry"))
+    return feats, note
+
+
 SOURCES = {
     "gridics": {"label": "Gridics / PropZone", "layers": gridics_layers, "fetch": gridics_fetch,
                 "match": "gridics.com",
@@ -1643,6 +1719,17 @@ SOURCES = {
                   "placeholder": "https://elmonte.geoviewer.io/",
                   "hint": "Paste a GeoViewer city link. Only planning layers (zoning, overlays, plans) are offered. "
                           "Cities are set up once in geoviewer_cities.json."},
+    "mapgeo": {"label": "MapGeo", "layers": mapgeo_layers, "fetch": mapgeo_fetch,
+               "match": "mapgeo.io",
+               "placeholder": "https://quincyma.mapgeo.io/datasets/properties",
+               "hint": "Paste any <town>.mapgeo.io map link. Layers turned on in the link (themes=...) are preselected. "
+                       "Image-only layers such as aerial photos have no data and are not listed."},
+    "arcgis": {"label": "ArcGIS Online", "layers": arcgis_layers, "fetch": arcgis_fetch,
+               "match": "arcgis.com",
+               "placeholder": "https://fairviewcity.maps.arcgis.com/apps/webappviewer/index.html?id=b5d161e531e14788822bf5e8144f1884",
+               "hint": "Paste an ArcGIS map or app link (Web AppBuilder, Map Viewer, Instant Apps, Experience Builder, "
+                       "Dashboards), an ArcGIS Enterprise portal link, or a FeatureServer / MapServer link. "
+                       "Only public layers can be downloaded."},
 }
 
 
