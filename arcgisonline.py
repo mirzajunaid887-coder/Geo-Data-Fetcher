@@ -44,7 +44,7 @@ ZONING_WORDS = ("zoning", "zone district", "land use", "landuse", "overlay", "ge
                 "residential", "commercial", "agricultur", "industrial")
 NOT_ZONING = ("flood", "school", "fire", "zip", "voting", "precinct", "license", "permit", "address", "parcel")
 BIG_LAYER = 100_000          # layers larger than this are limited to the map's area
-MAX_FEATURES = 400_000       # hard cap for one download
+MAX_FEATURES = 400_00000       # hard cap for one download
 IMAGE_TYPES = ("ArcGISTiledMapServiceLayer", "ArcGISImageServiceLayer", "ArcGISTiledImageServiceLayer",
                "VectorTileLayer", "WMS", "WMTS", "WebTiledLayer", "BingMapsAerial", "BingMapsRoad",
                "BingMapsHybrid", "OpenStreetMap", "ArcGISSceneServiceLayer", "IntegratedMeshLayer")
