@@ -13,6 +13,7 @@ Sources (one tab each in the page):
   * GeoViewer            <city>.geoviewer.io (planning layers only; cities set up in geoviewer_cities.json)
   * MapGeo               <town>.mapgeo.io (any dataset link; vector layers rebuilt from map tiles)
   * ArcGIS Online        <org>.maps.arcgis.com apps / web maps, Enterprise portals, FeatureServer/MapServer links
+  * zoneomics            Paste a city map URL like that "https://www.zoneomics.com/zoning-maps/arkansas/fayetteville" or enter the city name with state "Fayetteville, Arkansas" 
 
 The server fetches layer data and sends it to the browser in parts under 3.5 MB
 (Vercel limit). The browser builds GeoJSON, CSV, Shapefile and the ZIP.
@@ -62,6 +63,7 @@ import ccgisc   # Champaign County GIS Consortium public map logic
 import geoviewer  # GeoViewer (geoviewer.io) planning layers from Mapbox tiles
 import mapgeo     # MapGeo (<town>.mapgeo.io) layers from CARTO vector tiles
 import arcgisonline  # ArcGIS Online / Enterprise apps and web maps (REST /query)
+import zoneomics  # Zoneomics zoning tiles (user.zoneomics.com) 
 
 
 API = "https://pr1-api.gridics.com/api/ui-api"
@@ -1695,6 +1697,91 @@ def arcgis_fetch(meta, p):
         f["geometry"] = _round_geom(f.get("geometry"))
     return feats, note
 
+def zoneomics_layers(url):
+    try:
+        info = zoneomics.resolve(url)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+
+    try:
+        by_type, _ = zoneomics.fetch_city_grouped(info["city_id"], info["bbox"])
+    except Exception as e:
+        raise RuntimeError(f"Failed to fetch data: {e}")
+
+    layers = []
+    for gt, feats in by_type.items():
+        if not feats:
+            continue
+        title = {
+            "Polygon": "Zoning districts (Polygons)",
+            "MultiPolygon": "Zoning districts (MultiPolygons)",
+            "Point": "Points",
+            "LineString": "Lines",
+            "MultiLineString": "Lines (Multi)"
+        }.get(gt, f"{gt} features")
+        
+        # Show a preview of the available columns in the UI
+        sample_props = feats[0].get("properties", {}) if feats else {}
+        sample_keys = list(sample_props.keys())
+        attr_str = ", ".join(sample_keys[:5])
+        if len(sample_keys) > 5:
+            attr_str += "..."
+            
+        layers.append({
+            "id": f"zoneomics-{gt}",
+            "title": title,
+            "group": "Zoning",
+            "code": f"{len(feats):,} features · Attrs: {attr_str}",
+            "inUrl": True,
+            "zoning": True,
+            "payload": {
+                "city_id": info["city_id"],
+                "bbox": list(info["bbox"]),
+                "geometry_type": gt,
+            },
+        })
+
+    if not layers:
+        raise RuntimeError("No downloadable features were found.")
+
+    return {
+        "title": f"{info['city']}, {info['state']}",
+        "subtitle": "Zoneomics · public tile service",
+        "meta": {"city_id": info["city_id"], "bbox": list(info["bbox"])},
+        "layers": layers,
+        "groups": ["Zoning"],
+        "quick": [{"label": "All Zoning", "zoning": True}],
+        "combine": False,
+        "notes": [
+            "Features are grouped by geometry type. If a district crosses a tile boundary, "
+            "it may appear as separate polygons. Use QGIS 'Dissolve' to merge them."
+        ],
+    }
+
+def zoneomics_fetch(meta, p):
+    try:
+        city_id = int(meta.get("city_id"))
+    except (TypeError, ValueError):
+        raise RuntimeError("Invalid Zoneomics city. Load the layers again.")
+
+    bbox = meta.get("bbox")
+    if not (isinstance(bbox, (list, tuple)) and len(bbox) == 4):
+        raise RuntimeError("Invalid Zoneomics bounds. Load the layers again.")
+
+    gt = str(p.get("geometry_type") or "")
+    if not gt:
+        raise RuntimeError("Missing geometry type. Load the layers again.")
+
+    by_type, note = zoneomics.fetch_city_grouped(city_id, tuple(bbox))
+    feats = by_type.get(gt, [])
+    if not feats:
+        return [], f"No {gt} features found in this city."
+
+    for f in feats:
+        f["geometry"] = _round_geom(f.get("geometry"))
+    return feats, note
+
+
 
 SOURCES = {
     "gridics": {"label": "Gridics / PropZone", "layers": gridics_layers, "fetch": gridics_fetch,
@@ -1730,6 +1817,15 @@ SOURCES = {
                "hint": "Paste an ArcGIS map or app link (Web AppBuilder, Map Viewer, Instant Apps, Experience Builder, "
                        "Dashboards), an ArcGIS Enterprise portal link, or a FeatureServer / MapServer link. "
                        "Only public layers can be downloaded."},
+     "zoneomics": {
+        "label": "Zoneomics",
+        "layers": zoneomics_layers,
+        "fetch": zoneomics_fetch,
+        "match": "zoneomics.com",
+        "placeholder": "https://www.zoneomics.com/zoning-maps/arkansas/fayetteville",
+        "hint": "Paste a Zoneomics zoning-maps link. The city_id and geographic "
+                "bounds are found automatically from the page and the geocoder.",
+    },
 }
 
 

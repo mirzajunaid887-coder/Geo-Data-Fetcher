@@ -1,6 +1,0 @@
-__pycache__/
-*.pyc
-.env
-gridics_output/
-gridics_debug/
-*.zip

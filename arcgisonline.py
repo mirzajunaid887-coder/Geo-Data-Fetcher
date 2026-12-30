@@ -14,8 +14,8 @@ How it works: the app item names its web map(s); the web map lists its layers wi
 URLs; each layer is downloaded with the ArcGIS REST /query endpoint (paged, original geometry, all
 attributes). Map filters set in the web map (definition expressions) are kept.
 
-Very large layers (regional or national data, over BIG_LAYER features) are limited to the map's own
-area. Layers that need a sign-in, and picture-only layers (imagery, tiles), are reported but not
+Layers of any size up to BIG_LAYER features are downloaded in full (large ones in ID-range chunks).
+Only national-scale layers over BIG_LAYER features are limited to the map's own area. Layers that need a sign-in, and picture-only layers (imagery, tiles), are reported but not
 offered. Only public data is read; no login is ever used.
 """
 import ipaddress
@@ -43,8 +43,8 @@ SERVICE_RE = re.compile(r"^(https?://[^?#]+?/(?:FeatureServer|MapServer))(?:/(\d
 ZONING_WORDS = ("zoning", "zone district", "land use", "landuse", "overlay", "general plan", "future land",
                 "residential", "commercial", "agricultur", "industrial")
 NOT_ZONING = ("flood", "school", "fire", "zip", "voting", "precinct", "license", "permit", "address", "parcel")
-BIG_LAYER = 100_000          # layers larger than this are limited to the map's area
-MAX_FEATURES = 400_000       # hard cap for one download
+BIG_LAYER = 5_000_000        # only layers larger than this (national-scale data) are limited to the map's area
+CHUNK_OVER = 20_000          # layers larger than this are downloaded in ID-range chunks
 IMAGE_TYPES = ("ArcGISTiledMapServiceLayer", "ArcGISImageServiceLayer", "ArcGISTiledImageServiceLayer",
                "VectorTileLayer", "WMS", "WMTS", "WebTiledLayer", "BingMapsAerial", "BingMapsRoad",
                "BingMapsHybrid", "OpenStreetMap", "ArcGISSceneServiceLayer", "IntegratedMeshLayer")
@@ -470,27 +470,45 @@ def _merc_to_ll(c):
     return [_merc_to_ll(x) for x in c]
 
 
-def fetch_layer(link, key):
-    """Download one layer of a resolved link. Returns (features, note)."""
+_meta_cache = {}             # layer url -> (time, metadata)
+
+
+def _layer_meta(url):
+    with _lock:
+        hit = _meta_cache.get(url)
+        if hit and time.time() - hit[0] < CACHE_TTL:
+            return hit[1]
+    meta = get_json(url)
+    with _lock:
+        _meta_cache[url] = (time.time(), meta)
+    return meta
+
+
+def _context(link, key):
+    """Everything needed to query one layer of a resolved link."""
     res = resolve(link)
     layer = next((l for l in res["layers"] if l["key"] == key), None)
     if not layer:
         raise RuntimeError("Invalid ArcGIS layer. Load the layers again.")
     if layer["embedded"]:
-        feats = _embedded(res, layer)
-        return feats, "Features stored inside the web map." if feats else "This layer has no features."
-
+        return {"res": res, "layer": layer}
     url = layer["url"]
-    meta = get_json(url)
-    page = max(1, min(int(meta.get("maxRecordCount") or 1000), 2000))
-    use_geojson = "geojson" in (meta.get("supportedQueryFormats") or "").lower()
-    paginates = bool((meta.get("advancedQueryCapabilities") or {}).get("supportsPagination"))
+    meta = _layer_meta(url)
     fields = meta.get("fields") or []
-    oid = meta.get("objectIdField") or next((f["name"] for f in fields if f.get("type") == "esriFieldTypeOID"), None)
-    date_fields = {f["name"] for f in fields if f.get("type") == "esriFieldTypeDate"}
-    has_geom = bool(meta.get("geometryType"))
-    base = {"where": layer["where"] or "1=1", "outFields": "*", "returnGeometry": "true" if has_geom else "false",
-            "outSR": 4326, "f": "geojson" if use_geojson else "json"}
+    adv = meta.get("advancedQueryCapabilities") or {}
+    ctx = {
+        "res": res, "layer": layer, "url": url,
+        "page": max(1, min(int(meta.get("maxRecordCount") or 1000), 2000)),
+        "use_geojson": "geojson" in (meta.get("supportedQueryFormats") or "").lower(),
+        "paginates": bool(adv.get("supportsPagination")),
+        "oid": meta.get("objectIdField") or next((f["name"] for f in fields
+                                                    if f.get("type") == "esriFieldTypeOID"), None),
+        "date_fields": {f["name"] for f in fields if f.get("type") == "esriFieldTypeDate"},
+        "stats": bool(adv.get("supportsStatistics", meta.get("supportsStatistics"))),
+    }
+    base = {"where": layer["where"] or "1=1", "outFields": "*",
+            "returnGeometry": "true" if meta.get("geometryType") else "false",
+            "outSR": 4326, "f": "geojson" if ctx["use_geojson"] else "json"}
     note = None
     if layer["big"]:
         w, s, e, n = res["area"]
@@ -499,35 +517,141 @@ def fetch_layer(link, key):
                     geometryType="esriGeometryEnvelope", inSR=4326, spatialRel="esriSpatialRelIntersects")
         note = (f"This layer has {layer['count']:,} features in total, so only the ones in the map's area "
                 f"were downloaded.")
+    ctx["base"], ctx["note"] = base, note
+    ctx["count_params"] = {k: v for k, v in base.items() if k not in ("outFields", "returnGeometry", "outSR", "f")}
+    return ctx
 
-    def convert(data):
-        if use_geojson:
-            return [{"type": "Feature", "geometry": f.get("geometry"),
-                     "properties": _fix_dates(dict(f.get("properties") or {}), date_fields)}
-                    for f in data.get("features", [])]
-        return [{"type": "Feature", "geometry": esri_to_geojson(f.get("geometry")),
-                 "properties": _fix_dates(dict(f.get("attributes") or {}), date_fields)}
+
+def _convert(ctx, data):
+    df = ctx["date_fields"]
+    if ctx["use_geojson"]:
+        return [{"type": "Feature", "geometry": f.get("geometry"),
+                 "properties": _fix_dates(dict(f.get("properties") or {}), df)}
                 for f in data.get("features", [])]
+    return [{"type": "Feature", "geometry": esri_to_geojson(f.get("geometry")),
+             "properties": _fix_dates(dict(f.get("attributes") or {}), df)}
+            for f in data.get("features", [])]
 
-    count_params = {k: v for k, v in base.items() if k not in ("outFields", "returnGeometry", "outSR", "f")}
-    total = get_json(f"{url}/query", dict(count_params, returnCountOnly="true"), post=True)["count"]
+
+def _count(ctx):
+    return get_json(f"{ctx['url']}/query", dict(ctx["count_params"], returnCountOnly="true"), post=True)["count"]
+
+
+def _ids(ctx, extra_where=None, timeout=120):
+    p = dict(ctx["count_params"], returnIdsOnly="true")
+    if extra_where:
+        p["where"] = f"({p['where']}) AND ({extra_where})"
+    return sorted(get_json(f"{ctx['url']}/query", p, post=True, timeout=timeout).get("objectIds") or [])
+
+
+def plan_layer(link, key, chunk):
+    """For a large layer, split it into ranges of about `chunk` features each.
+
+    Returns None when the layer is small enough for a single download, otherwise
+    {"total", "kind": "oid"|"offset", "ranges": [[lo, hi], ...], "note"}.
+    "oid" ranges are inclusive OBJECTID ranges; "offset" ranges are [start, end) record offsets.
+    """
+    ctx = _context(link, key)
+    if ctx["layer"]["embedded"]:
+        return None
+    total = _count(ctx)
+    if not total or total <= CHUNK_OVER:
+        return None
+    chunk = max(1, min(int(chunk), ctx["page"]))    # one server request per range
+    out = {"total": total, "note": ctx["note"]}
+    if ctx["oid"]:
+        ids = None
+        try:
+            ids = _ids(ctx, timeout=240)
+        except RuntimeError:
+            ids = None
+        if ids:
+            out.update(kind="oid", ranges=[[ids[i], ids[min(i + chunk, len(ids)) - 1]]
+                                           for i in range(0, len(ids), chunk)])
+            return out
+        if ctx["stats"]:                      # no ID list: split the OBJECTID value range instead
+            try:
+                st = get_json(f"{ctx['url']}/query", dict(ctx["count_params"], outStatistics=json.dumps([
+                    {"statisticType": "min", "onStatisticField": ctx["oid"], "outStatisticFieldName": "lo"},
+                    {"statisticType": "max", "onStatisticField": ctx["oid"], "outStatisticFieldName": "hi"}])),
+                    post=True)
+                a = st["features"][0]["attributes"]
+                lo, hi = int(a.get("lo", a.get("LO"))), int(a.get("hi", a.get("HI")))
+                width = max(1, math.ceil(chunk * (hi - lo + 1) / total))
+                out.update(kind="oid", ranges=[[v, min(v + width - 1, hi)] for v in range(lo, hi + 1, width)])
+                return out
+            except (RuntimeError, KeyError, IndexError, TypeError, ValueError):
+                pass
+    if ctx["paginates"]:
+        out.update(kind="offset", ranges=[[i, min(i + chunk, total)] for i in range(0, total, chunk)])
+        return out
+    raise RuntimeError(f"This layer has {total:,} features, and its server can't be split into smaller "
+                       "requests (no ID list, statistics or paging).")
+
+
+def fetch_range(link, key, kind, lo, hi):
+    """Download one range from plan_layer. Returns a list of GeoJSON features."""
+    ctx = _context(link, key)
+    if ctx["layer"]["embedded"]:
+        raise RuntimeError("Invalid ArcGIS layer. Load the layers again.")
+    url, page, base = ctx["url"], ctx["page"], ctx["base"]
+    lo, hi = int(lo), int(hi)
+    if kind == "offset":
+        if not ctx["paginates"]:
+            raise RuntimeError("This server does not support paging.")
+        feats = []
+        for off in range(lo, hi, page):
+            p = dict(base, resultOffset=off, resultRecordCount=min(page, hi - off))
+            if ctx["oid"]:
+                p["orderByFields"] = ctx["oid"]
+            feats += _convert(ctx, get_json(f"{url}/query", p, timeout=120, post=True))
+        return feats
+    if kind != "oid" or not ctx["oid"]:
+        raise RuntimeError("Invalid range.")
+    cond = f"{ctx['oid']} >= {lo} AND {ctx['oid']} <= {hi}"
+    # Most ranges fit in one request. If the server cut the answer short, fetch by exact IDs.
+    data = get_json(f"{url}/query", dict(base, where=f"({base['where']}) AND ({cond})"), timeout=120, post=True)
+    feats = _convert(ctx, data)
+    cut = data.get("exceededTransferLimit") or (data.get("properties") or {}).get("exceededTransferLimit")
+    if not cut and len(feats) < page:
+        return feats
+    ids = _ids(ctx, cond)
+    q = {k: v for k, v in base.items() if k not in ("where", "geometry", "geometryType", "inSR", "spatialRel")}
+    feats = []
+    for i in range(0, len(ids), page):
+        chunk = ids[i:i + page]
+        feats += _convert(ctx, get_json(f"{url}/query", dict(q, objectIds=",".join(map(str, chunk))),
+                                        timeout=120, post=True))
+    return feats
+
+
+def fetch_layer(link, key):
+    """Download one (small) layer of a resolved link in a single call. Returns (features, note).
+    Layers over CHUNK_OVER features are downloaded with plan_layer / fetch_range instead."""
+    ctx = _context(link, key)
+    res, layer = ctx["res"], ctx["layer"]
+    if layer["embedded"]:
+        feats = _embedded(res, layer)
+        return feats, "Features stored inside the web map." if feats else "This layer has no features."
+
+    url, page, base, note, oid = ctx["url"], ctx["page"], ctx["base"], ctx["note"], ctx["oid"]
+    total = _count(ctx)
     if not total:
         return [], "This layer has no features" + (" in the map's area." if layer["big"] else ".")
-    if total > MAX_FEATURES:
-        raise RuntimeError(f"This layer has {total:,} features, more than the {MAX_FEATURES:,} limit for one download.")
 
-    if paginates and oid:
+    if ctx["paginates"] and oid:
         def get_page(offset):
             p = dict(base, resultOffset=offset, resultRecordCount=page, orderByFields=oid)
-            return convert(get_json(f"{url}/query", p, timeout=120, post=True))
+            return _convert(ctx, get_json(f"{url}/query", p, timeout=120, post=True))
         chunks = range(0, total, page)
         fn = get_page
     else:
-        ids = sorted(get_json(f"{url}/query", dict(count_params, returnIdsOnly="true"), post=True).get("objectIds") or [])
+        ids = _ids(ctx)
         q = {k: v for k, v in base.items() if k not in ("where", "geometry", "geometryType", "inSR", "spatialRel")}
 
         def get_ids(chunk):
-            return convert(get_json(f"{url}/query", dict(q, objectIds=",".join(map(str, chunk))), timeout=120, post=True))
+            return _convert(ctx, get_json(f"{url}/query", dict(q, objectIds=",".join(map(str, chunk))),
+                                          timeout=120, post=True))
         chunks = [ids[i:i + page] for i in range(0, len(ids), page)]
         fn = get_ids
 
